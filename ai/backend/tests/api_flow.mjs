@@ -108,6 +108,8 @@ if (process.env.NO_IMAGE_ONLY) {
   check("an image is refused when the model takes none", r.status === 400 && j.error?.message.includes("does not accept images"), j);
   const t = await chat(blindKey, { model: "salam", messages: [{ role: "user", content: "text still works" }] });
   check("text still works on that model", t.status === 200, await t.text());
+  const h = await chat(blindKey, { model: "salam", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url } }] }, { role: "assistant", content: "x" }, { role: "user", content: "carry on" }] });
+  check("an earlier image does not block that model", h.status === 200, await h.text());
   console.log(`\n${passed} passed, ${failures.length} failed`);
   process.exit(failures.length ? 1 : 0);
 }
@@ -1084,8 +1086,67 @@ await refused("more than 12 MB together", [picPart(dataUrl(pixel(4500000))), pic
 await refused("seven images in one message", Array.from({ length: 7 }, () => picPart(dataUrl(pixel()))), "at most 6 images");
 await refused("an audio part", [say("x"), { type: "input_audio", input_audio: { data: "AAAA", format: "wav" } }], "Unsupported content part type");
 await refused("a file part", [{ type: "file", file: { file_id: "f1" } }], "Unsupported content part type");
-const many = await (await chat(seesKey, { model: "salam", messages: Array.from({ length: 21 }, () => ({ role: "user", content: [picPart(dataUrl(pixel()))] })) })).json();
-check("refused: more than 20 images in a request", many.error?.message?.includes("at most 20 images"), many);
+const turns = async (list) => {
+  const send = () => chat(seesKey, { model: "salam", messages: list });
+  let res = await send();
+  for (let i = 0; i < 20 && res.status === 429; i += 1) {
+    await res.text();
+    await new Promise((ok) => setTimeout(ok, 100));
+    res = await send();
+  }
+  const json = await res.json();
+  return { status: res.status, json, text: json.choices?.[0]?.message?.content ?? "", error: json.error };
+};
+const lastPrompt = async () => (await api("GET", "/keys/requests", seesSession)).json.requests[0].prompt;
+const times = (text, what) => text.split(what).length - 1;
+const LEFT = "[an earlier image was left out for size]";
+const UNUSABLE = "[an earlier image was left out because it cannot be used]";
+const shots = (n, data = pixel()) => Array.from({ length: n }, () => [
+  { role: "user", content: [picPart(dataUrl(data))] },
+  { role: "assistant", content: "seen" },
+]).flat();
+const many = await turns([...shots(25), { role: "user", content: "and now?" }]);
+const manyPrompt = await lastPrompt();
+check("older images beyond 20 are left out, not refused", many.status === 200 && many.text.startsWith("Saw images [image-6.png image/png, ") && many.text.includes("image-25.png") && times(many.text, "image/png") === 20, many.json);
+check("each left out image is replaced by a note, oldest first", times(manyPrompt, LEFT) === 5 && !manyPrompt.includes("[attached image-5.png]") && manyPrompt.indexOf(LEFT) < manyPrompt.indexOf("[attached image-6.png]"), manyPrompt.slice(0, 600));
+const heavy = await turns([...shots(3, pixel(4500000)), { role: "user", content: [say("new one"), picPart(dataUrl(pixel()))] }]);
+check("older images beyond 12 MB are left out", heavy.status === 200 && heavy.text === "Saw images [image-2.png image/png, image-3.png image/png, image-4.png image/png] and text []", heavy.json);
+const mixedTurn = await turns([...shots(20), { role: "user", content: [picPart(dataUrl(pixel())), picPart(dataUrl(pixel()))] }]);
+check("the newest turn's images are kept before older ones", mixedTurn.status === 200 && mixedTurn.text.includes("image-21.png") && mixedTurn.text.includes("image-22.png") && !mixedTurn.text.includes("image-2.png") && times(mixedTurn.text, "image/png") === 20, mixedTurn.json);
+const broken = await turns([
+  { role: "user", content: [picPart("https://example.com/a.png")] },
+  { role: "assistant", content: "x" },
+  { role: "user", content: [picPart(dataUrl("iVBORw0KGgo!!!!!!!!!!!!!!!!!"))] },
+  { role: "assistant", content: "x" },
+  { role: "user", content: [picPart(dataUrl(pixel(5300000)))] },
+  { role: "assistant", content: "x" },
+  { role: "user", content: Array.from({ length: 7 }, () => picPart(dataUrl(pixel()))) },
+  { role: "assistant", content: "x" },
+  { role: "user", content: "carry on" },
+]);
+const brokenPrompt = await lastPrompt();
+check("unusable images in earlier turns become a note", broken.status === 200 && times(brokenPrompt, UNUSABLE) === 3 && times(broken.text, "image/png") === 7, { json: broken.json, prompt: brokenPrompt.slice(0, 600) });
+const newestTwenty = await turns([...shots(2), ...Array.from({ length: 4 }, () => ({ role: "tool", name: "shot", content: Array.from({ length: 6 }, () => picPart(dataUrl(pixel()))) }))]);
+check("refused: more than 20 images in the newest turn", newestTwenty.status === 400 && newestTwenty.error?.message?.includes("at most 20 images"), newestTwenty.json);
+const newestHeavy = await turns([...shots(1), ...Array.from({ length: 3 }, () => ({ role: "tool", name: "shot", content: [picPart(dataUrl(pixel(4500000)))] }))]);
+check("refused: more than 12 MB across the newest tool results", newestHeavy.status === 400 && newestHeavy.error?.message?.includes("larger than 12 MB"), newestHeavy.json);
+const newestBad = await turns([...shots(25), { role: "user", content: [picPart("https://example.com/a.png")] }]);
+check("refused: a bad image in the newest turn after a long history", newestBad.status === 400 && newestBad.error?.message?.includes("base64"), newestBad.json);
+const prefilled = await turns([{ role: "user", content: [picPart("https://example.com/a.png")] }, { role: "assistant", content: "Sure," }]);
+check("refused: a trailing assistant message does not hide the newest turn", prefilled.status === 400, prefilled.json);
+const mLong = await see2([
+  ...Array.from({ length: 22 }, (_, i) => [
+    { role: "assistant", content: [{ type: "tool_use", id: `toolu_${i}`, name: "screenshot", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: `toolu_${i}`, content: [anthImage(pixel())] }] },
+  ]).flat(),
+]);
+check("messages format: a long agent session keeps working", mLong.status === 200 && times(mLong.text, "image/png") === 20 && mLong.text.includes("image-22.png"), mLong.json);
+const mHistoryBad = await see2([
+  { role: "user", content: [{ type: "image", source: { type: "url", url: "https://example.com/a.png" } }] },
+  { role: "assistant", content: "x" },
+  { role: "user", content: "carry on" },
+]);
+check("messages format: a URL source in an earlier turn becomes a note", mHistoryBad.status === 200 && (await lastPrompt()).includes(UNUSABLE), mHistoryBad.json);
 const mRemote = await see2([{ role: "user", content: [{ type: "image", source: { type: "url", url: "https://example.com/a.png" } }] }]);
 check("messages format: a URL source is refused", mRemote.status === 400 && mRemote.error?.type === "invalid_request_error" && mRemote.error.message.includes("base64"), mRemote.json);
 const mPdf = await see2([{ role: "user", content: [{ type: "document", source: { type: "base64", media_type: "application/pdf", data: "JVBERi0x" } }] }]);

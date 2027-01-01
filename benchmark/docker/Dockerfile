@@ -117,5 +117,48 @@ USER salam
 WORKDIR /repo/benchmark
 ENTRYPOINT ["/repo/entrypoint.sh"]
 
+FROM debian:stable-slim AS bench-blood
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl binutils gcc g++ libc6-dev clang lld tcc rustc golang-go \
+        python3 python3-numpy php-cli \
+    && rm -rf /var/lib/apt/lists/*
+ARG BLOOD_VERSION=0.0.30
+ARG BLOOD_SHA256=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
+ARG BLOOD_BENCHMARKS_COMMIT=3834e197aa3d716287d1f4e27a5f9e0a0bc3dbf5
+RUN set -eux; \
+    curl -fsSL -o /tmp/blood.tar.gz \
+        "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"; \
+    echo "${BLOOD_SHA256}  /tmp/blood.tar.gz" | sha256sum -c -; \
+    mkdir -p /opt/blood /opt/blood-benchmarks; \
+    tar -xzf /tmp/blood.tar.gz -C /opt/blood; \
+    curl -fsSL "https://github.com/anomalyco/blood-benchmarks/archive/${BLOOD_BENCHMARKS_COMMIT}.tar.gz" \
+        | tar -xz -C /opt/blood-benchmarks --strip-components=1; \
+    rm /tmp/blood.tar.gz; \
+    /opt/blood/blood --version
+COPY --from=salam-builder /repo/salam /repo/salam
+COPY std /repo/std
+COPY benchmark /repo/benchmark
+
+ENV SALAM_BIN=/repo/salam \
+    SALAM_STD=/repo/std \
+    BLOOD_BIN=/opt/blood/blood \
+    BLOOD_BENCHES=/opt/blood-benchmarks/benches/clbg-kernels \
+    BENCH_ROOT=/repo/benchmark \
+    BENCH_WORK=/tmp/salam_bench_work \
+    BLOOD_CACHE_DIR=/tmp/blood-cache \
+    GOCACHE=/tmp/go-cache
+
+HEALTHCHECK NONE
+
+RUN useradd -m salam \
+    && mkdir -p /opt/bench \
+    && "$SALAM_BIN" build /repo/benchmark/versus/versus.salam --release --output=/opt/bench/versus \
+    && chown -R salam:salam /repo/benchmark
+
+USER salam
+WORKDIR /repo/benchmark
+ENTRYPOINT ["/opt/bench/versus"]
+
 FROM toolchain AS shell
 ENTRYPOINT ["bash"]

@@ -601,6 +601,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Four more ways to grow a copy of a `Vector` or `HashMap` are E258, where the program used to read freed storage: an element placed in a struct literal (`H { items = grid.Get(0) }`, then `h.items.Push`), a lambda that copies its parameter or a captured container to a local and grows that, a callback that a function both calls and passes on, and a callback handed on through more than four functions. The check runs at compile time only, generated code is unchanged. Part of #5391.
 - `salam check` and `salam build` are much faster for a function with thousands of string variables. A function with 12,000 of them took 55 seconds to check and takes 4 seconds now, measured on one Linux x64 machine.
 - `salam check` reports the errors of a function with 120,000 variables in 1 second. It took 15 seconds on the same machine.
 - A compiler started by a relative path, as in `../salam/salam`, builds iPhone apps (it did not find `UIKit.tbd`) and pages with `--ssr` (it did not find the standard library). On Windows a relative path with a backslash works for phone apps too.

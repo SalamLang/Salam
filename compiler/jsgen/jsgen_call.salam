@@ -158,7 +158,13 @@ func jsg_bind_once(
 end
 
 func jsg_bind_place(
-    g &: Jg, s &: sm.Sema, a &: at.Ast, place: int, pre &: str.StringBuilder, held &: Vector<int>
+    g &: Jg,
+    s &: sm.Sema,
+    a &: at.Ast,
+    place: int,
+    later: bool,
+    pre &: str.StringBuilder,
+    held &: Vector<int>
 ):
     mut parts := Vector {} as Vector<int>
     defer parts.Free()
@@ -181,7 +187,8 @@ func jsg_bind_place(
     until i > 0:
         i--
         p := at.Get(a, parts.Get(i))
-        if p.kind == at.AST_INDEX and jsg_has_effect(a, p.b):
+        if p.kind == at.AST_INDEX and
+            (jsg_has_effect(a, p.b) or (later and at.KindOf(a, p.b) != at.AST_LITERAL)):
             jsg_bind_once(g, s, a, p.b, pre, held)
         end
     end
@@ -229,14 +236,16 @@ func jsg_call_finish(
     end
     rvar := jsg_fresh(g, "__r")
     mut pre := str.NewBuilder()
+    mut boxes := str.NewBuilder()
     mut argb := str.NewBuilder()
     mut post := str.NewBuilder()
-    mut ordered := false
+    mut last_effect := -1
     repeat cv.list.Len() in k:
         if jsg_has_effect(a, cv.list.Get(k)):
-            ordered = true
+            last_effect = k
         end
     end
+    ordered := last_effect >= 0
     callee := at.Get(a, cv.a)
     if str.Len(recv) > 0:
         first := ordered and callee.kind == at.AST_MEMBER and jsg_has_effect(a, callee.a) and
@@ -256,7 +265,7 @@ func jsg_call_finish(
         mut held := Vector {} as Vector<int>
         defer held.Free()
         if p2 != 0 and at.Get(a, p2).is_ref and not argv2.ref_arg_ptr and not argv2.user_index:
-            jsg_bind_place(g, s, a, argid, pre, held)
+            jsg_bind_place(g, s, a, argid, i2 < last_effect, pre, held)
         end
         if p2 != 0 and at.Get(a, p2).kind == at.AST_PARAM and at.Get(a, p2).is_ref and
             argv2.ref_arg_ptr:
@@ -275,7 +284,7 @@ func jsg_call_finish(
         else p2 != 0 and at.Get(a, p2).kind == at.AST_PARAM and at.Get(a, p2).is_ref and
             jsg_ref_boxable(argv2.kind):
             box := jsg_fresh(g, "__ref")
-            str.BufAppend(pre, "const " + box + " = [" + jsg_ref_arg_expr(g, s, a, argid) + "]; ")
+            str.BufAppend(boxes, "const " + box + " = [" + jsg_ref_arg_expr(g, s, a, argid) + "]; ")
             str.BufAppend(argb, box)
             if argv2.kind == at.AST_INDEX and argv2.a != 0 and
                 jsg_ptr_struct(s, at.Get(a, argv2.a).type_str) != 0:
@@ -331,16 +340,19 @@ func jsg_call_finish(
             i3++
         end
     end
-    if str.Len(str.BufStr(pre)) == 0 and str.Len(str.BufStr(post)) == 0:
+    if str.Len(str.BufStr(pre)) == 0 and str.Len(str.BufStr(boxes)) == 0 and
+        str.Len(str.BufStr(post)) == 0:
         plain := fn_expr + "(" + str.BufStr(argb) + ")"
         str.BufFree(pre)
+        str.BufFree(boxes)
         str.BufFree(argb)
         str.BufFree(post)
         ret plain
     end
-    r := "(() => { " + str.BufStr(pre) + "const " + rvar + " = " + fn_expr + "(" +
-        str.BufStr(argb) + ");" + str.BufStr(post) + " return " + rvar + "; })()"
+    r := "(() => { " + str.BufStr(pre) + str.BufStr(boxes) + "const " + rvar + " = " + fn_expr +
+        "(" + str.BufStr(argb) + ");" + str.BufStr(post) + " return " + rvar + "; })()"
     str.BufFree(pre)
+    str.BufFree(boxes)
     str.BufFree(argb)
     str.BufFree(post)
     ret r

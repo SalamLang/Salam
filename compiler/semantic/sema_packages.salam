@@ -1029,6 +1029,51 @@ func removed_package(name: str): str:
     ret ""
 end
 
+// our_code tells if the file being checked belongs to Salam itself: the std or
+// a source checkout. Only such code may talk to the browser directly.
+func our_code(s &: Sema): bool:
+    if pkg_in_stdlib(s.file) or pkg_rel_in_stdlib(s.file):
+        ret true
+    end
+    dir := dir_of(s.file)
+    ret str.Len(checkout_root(str.Len(dir) > 0 ? dir : ".")) > 0
+end
+
+func check_raw_package(s &: Sema, a &: at.Ast, imp: int, spec: str, path: str):
+    mut why := ""
+    if str.EndsWith(path, "std/js/js.salam"):
+        if at.Get(a, imp).op == NPM_MARK or our_code(s):
+            ret
+        end
+        why = i18.Tr(
+            "the package '%s' works only together with an npm package: add 'import \"npm:name\"' to this file; a page needs no JavaScript, use its variables and 'ui.Event'"
+        )
+    else str.EndsWith(path, "std/os/internal/jsi/jsi.salam"):
+        if our_code(s):
+            ret
+        end
+        why = i18.Tr("the package '%s' is internal to the standard library")
+    else:
+        ret
+    end
+    serr(s, 8, span_of(a, imp), co.Format1(why, co.ArgStr(spec)))
+end
+
+func check_raw_extern(s &: Sema, a &: at.Ast, id: int):
+    d := at.Get(a, id)
+    if not d.is_extern or d.a != 0 or not (str.StartsWith(d.name, "salam_js_") or str.StartsWith(d.name, "salam_web_")):
+        ret
+    end
+    if not our_code(s):
+        serr(
+            s, 8, span_of(a, id), co.Format1(
+                i18.Tr("'%s' is internal to the standard library; use a std package, or 'import \"npm:name\"' for a JavaScript library"),
+                co.ArgStr(d.name)
+            )
+        )
+    end
+end
+
 func load_import_file(s &: Sema, a &: at.Ast, imp: int):
     n := at.Get(a, imp)
     mut spec := n.name
@@ -1136,6 +1181,9 @@ func load_import_file(s &: Sema, a &: at.Ast, imp: int):
         s.missing_import = true
         ret
     end
+    if not is_file:
+        check_raw_package(s, a, imp, spec, path)
+    end
     at.SetTypeStr(a, imp, path)
     s.pkg_imported.Push(path)
     pk := load_package(s, a, path, imp)
@@ -1215,6 +1263,9 @@ func load_imports(s &: Sema, a &: at.Ast, program: int):
             own := at.Get(a, did).origin_lang
             s.lang = own.Len() > 0 ? own : save_lang
             load_import_file(s, a, did)
+        else at.KindOf(a, did) == at.AST_FUNC_DEF and at.Get(a, did).is_extern:
+            _sfx := sema_use_decl_file(s, a, did)
+            check_raw_extern(s, a, did)
         end
     end
     s.lang = save_lang

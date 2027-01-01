@@ -1,0 +1,190 @@
+package nativegen
+
+const AGGST_MAX_STORES := 8
+const AGGST_MAX_ZEROS := 2
+
+struct AggParts:
+    pub off: Vector<int> = Vector {}
+    pub size: Vector<int> = Vector {}
+    pub val: Vector<int> = Vector {}
+    pub typ: Vector<int> = Vector {}
+    pub zeros: int = 0
+    pub fill: bool = false
+    pub wiped_from: int = 0
+    pub wiped_to: int = 0
+end
+
+func aggst_clear(s &: AggParts):
+    s.off.Clear()
+    s.size.Clear()
+    s.val.Clear()
+    s.typ.Clear()
+    s.zeros = 0
+    s.fill = false
+    s.wiped_from = 0
+    s.wiped_to = 0
+end
+
+func aggst_free(s &: AggParts):
+    s.off.Free()
+    s.size.Free()
+    s.val.Free()
+    s.typ.Free()
+end
+
+func aggst_add(s &: AggParts, off: int, size: int, v: int, t: int):
+    s.off.Push(off)
+    s.size.Push(size)
+    s.val.Push(v)
+    s.typ.Push(t)
+end
+
+func aggst_cover(s &: AggParts, off: int, size: int): int:
+    mut n := 0
+    repeat s.off.Len() in k:
+        lo := s.off[k]
+        hi := lo + s.size[k]
+        if lo < off + size and off < hi:
+            if lo > off or hi < off + size: ret -1 end
+            n++
+        end
+    end
+    ret n
+end
+
+func aggst_wipe(s &: AggParts, off: int, size: int):
+    if not s.fill or off < s.wiped_from: s.wiped_from = off end
+    if off + size > s.wiped_to: s.wiped_to = off + size end
+    s.fill = true
+end
+
+func aggst_chain(g &: Ng, at_i: int, s &: AggParts): int:
+    t := g.v_ty[g.i_a[at_i]]
+    mut v := g.i_a[at_i]
+    mut low := at_i
+    until g.v_kind[v] == VK_INS and g.i_op[g.v_def[v]] == OP_INSV:
+        d := g.v_def[v]
+        if g.i_ty[d] != t or g.i_blk[d] != g.i_blk[at_i] or g.v_uses[v] != 1: ret -1 end
+        off := g.i_d[d] as int
+        size := tsize(g, g.i_x[d])
+        c := aggst_cover(s, off, size)
+        kind := g.v_kind[g.i_b[d]]
+        if s.off.Len() >= AGGST_MAX_STORES or (c < 0 and kind != VK_UNDEF and kind != VK_ZERO): ret -1 end
+        if c == 0 and off < s.wiped_to and off + size > s.wiped_from: ret -1 end
+        if c < 0 and kind == VK_ZERO: aggst_wipe(s, off, size) end
+        if c == 0 and size > 0: aggst_add(s, off, size, g.i_b[d], g.i_x[d]) end
+        low = d
+        v = g.i_a[d]
+    end
+    if low == at_i or (g.v_kind[v] != VK_ZERO and g.v_kind[v] != VK_UNDEF): ret -1 end
+    mut i := low
+    until i != at_i:
+        op := g.i_op[i]
+        if op == OP_CALL or op == OP_RMW or op == OP_CMPXCHG or op == OP_FENCE: ret -1 end
+        i = g.i_next[i]
+    end
+    ret v
+end
+
+func aggst_holes(g &: Ng, s &: AggParts, t: int, base: int): bool:
+    size := tsize(g, t)
+    if size == 0: ret true end
+    c := aggst_cover(s, base, size)
+    if c == 1: ret true end
+    if c == 0:
+        s.zeros++
+        aggst_add(s, base, size, zero_of(g, t), t)
+        ret true
+    end
+    if g.t_kind[t] != TK_STRUCT: ret false end
+    repeat g.t_nf[t] in f:
+        if not aggst_holes(g, s, field_ty(g, t, f), base + field_off(g, t, f)): ret false end
+    end
+    ret true
+end
+
+func zero_of(g &: Ng, t: int): int:
+    if is_agg(g, t): ret new_val(g, VK_ZERO, t, 0 as i64) end
+    if is_flt(g, t): ret new_val(g, VK_FLT, t, 0 as i64) end
+    ret const_int(g, t, 0 as i64)
+end
+
+func aggst_pays(g &: Ng, s &: AggParts): bool:
+    mut live := 0
+    mut zeros := s.zeros
+    repeat s.val.Len() in k:
+        v := s.val[k]
+        if not zero_const(g, v):
+            live++
+        else k < s.val.Len() - s.zeros:
+            zeros++
+        end
+    end
+    ret live > 0 and zeros <= AGGST_MAX_ZEROS and s.val.Len() <= AGGST_MAX_STORES
+end
+
+func aggst_emit(g &: Ng, at_i: int, s &: AggParts): int:
+    p := g.i_b[at_i]
+    before := g.i_prev[at_i]
+    repeat s.val.Len() in k:
+        if g.v_kind[s.val[k]] == VK_UNDEF: continue end
+        st := ins_new(g, OP_STORE, T_VOID)
+        g.i_a[st] = s.val[k]
+        g.i_b[st] = s.off[k] == 0 ? p : aggst_addr(g, p, s.off[k], at_i)
+        g.i_x[st] = s.typ[k]
+        ins_before(g, at_i, st)
+    end
+    next := g.i_next[at_i]
+    ins_unlink(g, at_i)
+    ret before >= 0 ? g.i_next[before] : next
+end
+
+func aggst_addr(g &: Ng, p: int, off: int, at_i: int): int:
+    ad := ins_new(g, OP_ADDR, T_PTR)
+    d := g.v_kind[p] == VK_INS ? g.v_def[p] : -1
+    if d >= 0 and g.i_op[d] == OP_ADDR and is_imm32(g.i_d[d] + (off as i64)):
+        g.i_a[ad] = g.i_a[d]
+        g.i_b[ad] = g.i_b[d]
+        g.i_x[ad] = g.i_x[d]
+        g.i_d[ad] = g.i_d[d] + (off as i64)
+    else:
+        g.i_a[ad] = p
+        g.i_b[ad] = -1
+        g.i_x[ad] = 1
+        g.i_d[ad] = off as i64
+    end
+    v := new_res(g, ad)
+    ins_before(g, at_i, ad)
+    ret v
+end
+
+func split_struct_stores(g &: Ng): bool:
+    if g.off_aggst or g.wsz != 8: ret false end
+    count_uses(g)
+    mut s := AggParts {}
+    mut changed := false
+    each b in g.b_rpo:
+        mut i := g.b_first[b]
+        until i >= 0:
+            mut next := g.i_next[i]
+            if g.i_op[i] == OP_STORE and (g.i_f[i] & (IF_VOLATILE | IF_ATOMIC)) == 0 and
+                is_agg(g, g.v_ty[g.i_a[i]]) and not aggst_local(g, g.i_b[i]):
+                aggst_clear(s)
+                base := aggst_chain(g, i, s)
+                if base >= 0 and ((g.v_kind[base] == VK_UNDEF and not s.fill) or
+                    aggst_holes(g, s, g.v_ty[g.i_a[i]], 0)) and aggst_pays(g, s):
+                    next = aggst_emit(g, i, s)
+                    changed = true
+                end
+            end
+            i = next
+        end
+    end
+    aggst_free(s)
+    if changed: dce(g) end
+    ret changed
+end
+
+func aggst_local(g &: Ng, p: int): bool:
+    ret g.v_kind[p] == VK_ARG or (g.v_kind[p] == VK_INS and g.i_op[g.v_def[p]] == OP_ALLOCA)
+end

@@ -1,0 +1,489 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package docx
+
+import encoding.xml
+import mem
+import str
+import unicode
+
+struct _Span:
+    pub start: int = 0
+    pub size: int = 0
+    pub rtl: bool = false
+end
+
+struct _Atom:
+    pub node: int = 0
+    pub start: int = 0
+    pub size: int = 0
+    pub code: int = 0
+end
+
+func _strong(cp: int): int:
+    kind := unicode.BidiClass(cp)
+    if kind == unicode.BcR or kind == unicode.BcAL: ret 1 end
+    if kind == unicode.BcL: ret 0 end
+    ret -1
+end
+
+func _first_strong(value: str): int:
+    mut i := 0
+    mut cp := 0
+    n := value.Len()
+    until i < n:
+        i = str.CodePointAt(value, i, cp)
+        side := _strong(cp)
+        if side >= 0: ret side end
+    end
+    ret -1
+end
+
+func _spans(value: str, base: bool): Vector<_Span>:
+    mut out := Vector {} as Vector<_Span>
+    mut i := 0
+    mut cp := 0
+    mut done := 0
+    mut side := -1
+    mut edge := 0
+    base_side := base ? 1 : 0
+    n := value.Len()
+    until i < n:
+        from := i
+        i = str.CodePointAt(value, i, cp)
+        now := _strong(cp)
+        if now < 0: continue end
+        if side < 0:
+            if now != base_side and from > 0:
+                out.Push(_Span { start = 0, size = from, rtl = base })
+                done = from
+            end
+        else now != side:
+            next := side == base_side ? from : edge
+            out.Push(_Span { start = done, size = next - done, rtl = side == 1 })
+            done = next
+        end
+        side = now
+        edge = i
+    end
+    if side >= 0 and side != base_side and edge < n:
+        out.Push(_Span { start = done, size = edge - done, rtl = side == 1 })
+        done = edge
+        side = base_side
+    end
+    if done < n:
+        last := side < 0 ? base : side == 1
+        out.Push(_Span { start = done, size = n - done, rtl = last })
+    end
+    ret out
+end
+
+func _clean(value: str): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    mut i := 0
+    mut cp := 0
+    n := value.Len()
+    until i < n:
+        from := i
+        i = str.CodePointAt(value, i, cp)
+        if cp == 13:
+            p := value as void* as u8*
+            if i >= n or p[i] as int != 10: str.BufAppendChar(sb, 10) end
+        else cp == 9 or cp == 10:
+            str.BufAppendChar(sb, cp)
+        else cp < 32 or cp == 65534 or cp == 65535 or (cp >= 55296 and cp <= 57343):
+            continue
+        else cp == 65533 or (i - from == 1 and cp > 127):
+            str.BufAppendCp(sb, 65533)
+        else:
+            str.BufAppendCp(sb, cp)
+        end
+    end
+    ret str.BufStr(sb)
+end
+
+func _run_rtl(d &: Document, part: int, run: int): bool:
+    p := d._parts.Ref(part)
+    rpr := _child(p.dom, run, "rPr", d._prefix)
+    if rpr < 0: ret false end
+    rtl := _child(p.dom, rpr, "rtl", d._prefix)
+    ret _on(p.dom, rtl)
+end
+
+func _properties(d &: Document, part: int, owner: int, local: str): int:
+    p := d._parts.Ref(part)
+    found := _child(p.dom, owner, local, d._prefix)
+    if found >= 0: ret found end
+    made := _new(d, part, local)
+    mut ids := _element_ids(p.dom, owner)
+    defer ids.Free()
+    if ids.Len() > 0:
+        xml.InsertBefore(p.dom, owner, made, ids.Get(0))
+    else:
+        xml.Append(p.dom, owner, made)
+    end
+    ret made
+end
+
+func _remove_children(d &: Document, part: int, parent: int, local: str):
+    p := d._parts.Ref(part)
+    mut at := _child(p.dom, parent, local, d._prefix)
+    until at >= 0:
+        xml.RemoveChild(p.dom, parent, at)
+        at = _child(p.dom, parent, local, d._prefix)
+    end
+end
+
+func _set_direction(d &: Document, part: int, run: int, rtl: bool):
+    p := d._parts.Ref(part)
+    if not rtl and _child(p.dom, run, "rPr", d._prefix) < 0: ret end
+    rpr := _properties(d, part, run, "rPr")
+    _remove_children(d, part, rpr, "rtl")
+    if not rtl: ret end
+    made := _new(d, part, "rtl")
+    _insert_ordered(d, part, rpr, made, ["cs", "em", "lang", "eastAsianLayout", "specVanish", "oMath", "rPrChange"])
+    names := ["b", "i", "sz"]
+    twins := ["bCs", "iCs", "szCs"]
+    repeat len(names) in i:
+        source := _child(p.dom, rpr, names[i], d._prefix)
+        if source < 0 or _child(p.dom, rpr, twins[i], d._prefix) >= 0: continue end
+        twin := _new(d, part, twins[i])
+        val := _attr(p.dom, source, "val")
+        if val != "": _set_w(d, part, twin, "val", val) end
+        mut ids := _element_ids(p.dom, rpr)
+        mut next := -1
+        repeat ids.Len() in k:
+            if ids.Get(k) == source and k + 1 < ids.Len(): next = ids.Get(k + 1) end
+        end
+        ids.Free()
+        if next >= 0:
+            xml.InsertBefore(p.dom, rpr, twin, next)
+        else:
+            xml.Append(p.dom, rpr, twin)
+        end
+    end
+end
+
+func _fill_run(d &: Document, part: int, run: int, value: str):
+    n := value.Len()
+    p := value as void* as u8*
+    mut from := 0
+    repeat n + 1 in i:
+        c := i < n ? p[i] as int : 0
+        if c != 0 and c != 9 and c != 10: continue end
+        if i > from:
+            piece := str.Substr(value, from, i - from)
+            node := _append(d, part, run, "t")
+            _set_text(d, part, node, piece)
+            mem.Free(piece as void*)
+        end
+        if c == 9: _append(d, part, run, "tab") end
+        if c == 10: _append(d, part, run, "br") end
+        from = i + 1
+    end
+end
+
+func _empty_run(d &: Document, part: int, run: int): bool:
+    p := d._parts.Ref(part)
+    mut ids := _element_ids(p.dom, run)
+    defer ids.Free()
+    repeat ids.Len() in i:
+        if not _is_w(p.dom, ids.Get(i), "rPr", d._prefix): ret false end
+    end
+    ret true
+end
+
+
+func _insert_after(d &: Document, part: int, node: int, made: int):
+    p := d._parts.Ref(part)
+    parent := xml.Parent(p.dom, node)
+    next := xml.NextSibling(p.dom, node)
+    if next >= 0:
+        xml.InsertBefore(p.dom, parent, made, next)
+    else:
+        xml.Append(p.dom, parent, made)
+    end
+end
+
+func _new_run(d &: Document, part: int, model: int): int:
+    p := d._parts.Ref(part)
+    run := _new(d, part, "r")
+    rpr := _child(p.dom, model, "rPr", d._prefix)
+    if rpr >= 0:
+        copy := _clone(d, part, rpr)
+        xml.Append(p.dom, run, copy)
+    end
+    ret run
+end
+
+func _collect_atoms(d &: Document, part: int, id: int, atoms &: Vector<_Atom>, sb &: str.StringBuilder):
+    p := d._parts.Ref(part)
+    mut ids := _element_ids(p.dom, id)
+    defer ids.Free()
+    repeat ids.Len() in i:
+        child := ids.Get(i)
+        branch := _alternate(p.dom, child)
+        if branch >= 0:
+            _collect_atoms(d, part, branch, atoms, sb)
+            continue
+        end
+        if _is_w(p.dom, child, "p", d._prefix) or _is_w(p.dom, child, "pPr", d._prefix): continue end
+        if _is_w(p.dom, child, "rPr", d._prefix) or _is_w(p.dom, child, "del", d._prefix): continue end
+        if _is_w(p.dom, child, "moveFrom", d._prefix): continue end
+        start := str.BufLen(sb) as int
+        if _is_w(p.dom, child, "t", d._prefix):
+            text := xml.Text(p.dom, child)
+            str.BufAppend(sb, text)
+            atoms.Push(_Atom { node = child, start = start, size = text.Len() })
+            mem.Free(text as void*)
+        else _is_w(p.dom, child, "tab", d._prefix):
+            str.BufAppendChar(sb, 9)
+            atoms.Push(_Atom { node = child, start = start, size = 1, code = 9 })
+        else _is_w(p.dom, child, "br", d._prefix) and _attr(p.dom, child, "type") == "":
+            str.BufAppendChar(sb, 10)
+            atoms.Push(_Atom { node = child, start = start, size = 1, code = 10 })
+        else:
+            _collect_atoms(d, part, child, atoms, sb)
+        end
+    end
+end
+
+func _detach(d &: Document, part: int, node: int):
+    p := d._parts.Ref(part)
+    xml.RemoveChild(p.dom, xml.Parent(p.dom, node), node)
+end
+
+func _atom_slice(d &: Document, part: int, atom: _Atom, from: int, until_: int): str:
+    if atom.code != 0 or (until_ >= 0 and until_ <= from): ret str.Clone("") end
+    p := d._parts.Ref(part)
+    text := xml.Text(p.dom, atom.node)
+    defer mem.Free(text as void*)
+    end_ := until_ < 0 ? text.Len() : until_
+    ret str.Substr(text, from, end_ - from)
+end
+
+func _join3(a: str, b: str, c: str): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, a)
+    str.BufAppend(sb, b)
+    str.BufAppend(sb, c)
+    ret str.BufStr(sb)
+end
+
+func _value_spans(value: str, run_rtl: bool): Vector<_Span>:
+    mut spans := _spans(value, run_rtl)
+    mut rtl := false
+    mut ltr := false
+    mut i := 0
+    mut cp := 0
+    n := value.Len()
+    until i < n:
+        i = str.CodePointAt(value, i, cp)
+        side := _strong(cp)
+        if side == 1: rtl = true end
+        if side == 0: ltr = true end
+    end
+    if rtl and ltr: ret spans end
+    spans.Free()
+    mut whole := Vector {} as Vector<_Span>
+    whole.Push(_Span { start = 0, size = n, rtl = rtl or (not ltr and run_rtl) })
+    ret whole
+end
+
+func _drop_empty_run(d &: Document, part: int, run: int):
+    p := d._parts.Ref(part)
+    if _is_w(p.dom, run, "r", d._prefix) and _empty_run(d, part, run): _detach(d, part, run) end
+end
+
+func _detach_text(d &: Document, part: int, node: int):
+    p := d._parts.Ref(part)
+    run := xml.Parent(p.dom, node)
+    _detach(d, part, node)
+    _drop_empty_run(d, part, run)
+end
+
+func _simple(value: str, run_rtl: bool): bool:
+    p := value as void* as u8*
+    repeat value.Len() in i:
+        if p[i] as int == 9 or p[i] as int == 10: ret false end
+    end
+    if _first_strong(value) < 0: ret true end
+    mut spans := _value_spans(value, run_rtl)
+    defer spans.Free()
+    ret spans.Len() == 1 and spans.Get(0).rtl == run_rtl
+end
+
+func _replace_span(
+    d &: Document, part: int, atoms: Vector<_Atom>, a: int, b: int, value: str
+):
+    mut first := 0
+    until atoms.Get(first).start + atoms.Get(first).size <= a: first++ end
+    mut last := first
+    until atoms.Get(last).start + atoms.Get(last).size < b: last++ end
+    head_atom := atoms.Get(first)
+    tail_atom := atoms.Get(last)
+    head := _atom_slice(d, part, head_atom, 0, a - head_atom.start)
+    tail := _atom_slice(d, part, tail_atom, b - tail_atom.start, -1)
+    defer mem.Free(head as void*)
+    defer mem.Free(tail as void*)
+    mut i := first + 1
+    until i < last:
+        _detach_text(d, part, atoms.Get(i).node)
+        i++
+    end
+    if last != first:
+        if tail_atom.code == 0 and tail.Len() > 0:
+            _set_text(d, part, tail_atom.node, tail)
+        else:
+            _detach_text(d, part, tail_atom.node)
+        end
+    end
+    p := d._parts.Ref(part)
+    run := xml.Parent(p.dom, head_atom.node)
+    in_run := _is_w(p.dom, run, "r", d._prefix)
+    rtl := in_run and _run_rtl(d, part, run)
+    rest := last == first ? tail : ""
+    if head_atom.code == 0 and (not in_run or _simple(value, rtl)):
+        joined := _join3(head, value, rest)
+        if joined.Len() > 0:
+            _set_text(d, part, head_atom.node, joined)
+        else:
+            _detach_text(d, part, head_atom.node)
+        end
+        mem.Free(joined as void*)
+        ret
+    end
+    if not in_run: ret end
+    after := _new_run(d, part, run)
+    if rest.Len() > 0:
+        node := _append(d, part, after, "t")
+        _set_text(d, part, node, rest)
+    end
+    mut ids := _element_ids(p.dom, run)
+    defer ids.Free()
+    mut seen := false
+    repeat ids.Len() in k:
+        if seen:
+            xml.RemoveChild(p.dom, run, ids.Get(k))
+            xml.Append(p.dom, after, ids.Get(k))
+        end
+        if ids.Get(k) == head_atom.node: seen = true end
+    end
+    if head.Len() > 0:
+        _set_text(d, part, head_atom.node, head)
+    else:
+        _detach(d, part, head_atom.node)
+    end
+    has_strong := _first_strong(value) >= 0
+    mut spans := _value_spans(value, rtl)
+    defer spans.Free()
+    mut at := run
+    repeat spans.Len() in k:
+        span := spans.Get(k)
+        made := _new_run(d, part, run)
+        if has_strong: _set_direction(d, part, made, span.rtl) end
+        piece := str.Substr(value, span.start, span.size)
+        _fill_run(d, part, made, piece)
+        mem.Free(piece as void*)
+        _insert_after(d, part, at, made)
+        at = made
+    end
+    if not _empty_run(d, part, after): _insert_after(d, part, at, after) end
+    if _empty_run(d, part, run): _detach(d, part, run) end
+end
+
+func _replace_paragraph(d &: Document, part: int, paragraph: int, find: str, value: str): int:
+    mut atoms := Vector {} as Vector<_Atom>
+    defer atoms.Free()
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    _collect_atoms(d, part, paragraph, atoms, sb)
+    text := str.BufStr(sb)
+    defer mem.Free(text as void*)
+    mut hits := Vector {} as Vector<int>
+    defer hits.Free()
+    mut from := 0
+    until from < text.Len():
+        at := str.IndexFrom(text, find, from)
+        if at < 0: break end
+        hits.Push(at)
+        from = at + find.Len()
+    end
+    mut k := hits.Len() - 1
+    until k >= 0:
+        _replace_span(d, part, atoms, hits.Get(k), hits.Get(k) + find.Len(), value)
+        k--
+    end
+    ret hits.Len()
+end
+
+func _paragraphs(x &: xml.Document, id: int, prefix: str, out &: Vector<int>):
+    if _is_w(x, id, "p", prefix): out.Push(id) end
+    mut ids := _element_ids(x, id)
+    defer ids.Free()
+    repeat ids.Len() in i: _paragraphs(x, ids.Get(i), prefix, out) end
+end
+
+
+func _has(list: Vector<int>, value: int): bool:
+    repeat list.Len() in i:
+        if list.Get(i) == value: ret true end
+    end
+    ret false
+end
+
+func _text_parts(d &: Document): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    out.Push(d._main)
+    kinds := ["/header", "/footer", "/footnotes", "/endnotes"]
+    repeat len(kinds) in k:
+        try:
+            mut found := try _related(d, d._main, kinds[k])
+            defer found.Free()
+            repeat found.Len() in i:
+                if not _has(out, found.Get(i)): out.Push(found.Get(i)) end
+            end
+        catch _e:
+            continue
+        end
+    end
+    ret out
+end
+
+@en "Replace"
+@fa "جایگزینی"
+pub func Replace(d &: Document, find: str, value: str): int:
+    if d._main < 0 or find.Len() == 0: ret 0 end
+    clean := _clean(value)
+    defer mem.Free(clean as void*)
+    mut total := 0
+    mut parts := _text_parts(d)
+    defer parts.Free()
+    repeat parts.Len() in i:
+        at := parts.Get(i)
+        part := d._parts.Ref(at)
+        if not part.parsed: continue end
+        mut list := Vector {} as Vector<int>
+        defer list.Free()
+        _paragraphs(part.dom, xml.Root(part.dom), d._prefix, list)
+        repeat list.Len() in k:
+            count := _replace_paragraph(d, at, list.Get(k), find, clean)
+            if count > 0: part.dirty = true end
+            total += count
+        end
+    end
+    ret total
+end

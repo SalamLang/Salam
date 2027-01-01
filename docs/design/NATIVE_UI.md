@@ -82,7 +82,11 @@ one element onto another.
 ## `gui.ui` in a web build
 
 A web build has no native engine: the browser holds the elements and the web
-runtime renders the page. These calls work there against the DOM:
+runtime renders the page. A production page leaves the engine out of its script
+(`compiler/driver/driver_js_web.salam`), unless it can open one itself, like with
+`ui.RenderPage`. So a function with a browser half must test `_web_live()` or
+`_web_native_only()` at the top level of its body, and return or use `else`.
+These calls work there against the DOM:
 
 - `ById`, `ByKey` and the element methods `Exists`, `Tag`, `Text`, `SetText`,
   `Value`, `SetValue`, `Checked`, `SetChecked`, `Focus`, `ScrollIntoView`,
@@ -676,7 +680,7 @@ is not parsed again, and rows are found and moved by key.
 
 A style that picks between written values, such as
 `background = on ? "red" : "green"`, becomes one class per value in the
-stylesheet, and the script only names the class. The style reader is sent only
+style sheet, and the script only names the class. The style reader is sent only
 when a page builds a value while it runs, such as `width = 100% - pad`.
 
 A component with written variables inside `each` has no comments of its own:
@@ -708,8 +712,7 @@ through a function of the program) becomes a page part: a pair of comments
 and a render function, like an instance without state. The compiler records
 which globals every instance and page part reads, and before every statement
 of the program that may write one of them (the write analysis of the native
-target) it adds `salamWsTouch` for each of them. Static IDs inside instances
-and page parts still count for `dom.ById` checks (E138).
+target) it adds `salamWsTouch` for each of them.
 
 `ui.ScopeRuns()` counts scope re-runs (a full re-run counts one), for tests.
 

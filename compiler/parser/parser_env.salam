@@ -36,6 +36,9 @@ k_env_member_fa := [
 
 mut g_env_used := false
 
+// Above zero inside a page or a component, where 'page.width' is a value.
+mut g_env_body := 0
+
 mut g_env_page_at := Vector {} as Vector<str>
 
 func env_is_page(name: str): bool:
@@ -186,7 +189,21 @@ func env_router_member(name: str): bool:
     ret false
 end
 
-func env_page_member(p &: Ps, i: int): bool:
+// A name that 'page' had before 'page.route', or a call into a package named
+// 'page'; both are reported or resolved later.
+func env_other_member(p &: Ps, i: int): bool:
+    if p.toks.toks.Get(skip_comments_from(p, i + 1)).kind == tok.TK_LPAREN:
+        ret true
+    end
+    each w in str.Split(ENV_ROUTE_FIELDS, "|"):
+        if str.Equals(env_loose(w), env_loose(p.toks.toks.Get(i).lexeme)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func env_page_member(p &: Ps, i: int, strict: bool): bool:
     t := p.toks.toks.Get(i)
     d := skip_comments_from(p, i + 1)
     if d >= p.count or p.toks.toks.Get(d).kind != tok.TK_DOT:
@@ -213,7 +230,8 @@ func env_page_member(p &: Ps, i: int): bool:
             hit = -1
         end
     end
-    if hit < 0 and env_router_member(p.toks.toks.Get(m1).lexeme):
+    if hit < 0 and (env_router_member(p.toks.toks.Get(m1).lexeme) or
+        (not strict and env_other_member(p, m1))):
         ret false
     end
     if hit < 0:
@@ -262,6 +280,31 @@ func env_page_member(p &: Ps, i: int): bool:
     end
     g_env_used = true
     ret true
+end
+
+// 'page.width' as a value: in the content of an element, an attribute or a
+// handler. It reads the same name as a condition does.
+func env_value(p &: Ps):
+    if g_env_body == 0 or not env_is_page(p_peek(p).lexeme) or p_prev(p).kind == tok.TK_DOT:
+        ret
+    end
+    at_word := p_peek(p)
+    if not env_page_member(p, p.pos, false):
+        ret
+    end
+    next := p.toks.toks.Get(skip_comments_from(p, p.pos + 1)).kind
+    if tk_is_assign_op(next) or next == tok.TK_PLUS_PLUS or next == tok.TK_MINUS_MINUS:
+        lg.LogAt(
+            p.lgr,
+            lg.PH_PARSER,
+            lg.LOG_ERROR,
+            p.file,
+            at_word.begin_line as int,
+            at_word.begin_col as int,
+            i18.Tr("E497: a value of 'page' follows the window, so it cannot be changed")
+        )
+        p.had_error = true
+    end
 end
 
 func env_loose(s: str): str:
@@ -320,7 +363,7 @@ func env_rewrite_cond(p &: Ps):
             i = skip_comments_from(p, i + 1)
             continue
         end
-        if env_is_page(t.lexeme) and env_page_member(p, i):
+        if env_is_page(t.lexeme) and env_page_member(p, i, true):
             i = skip_comments_from(p, i + 1)
             continue
         end

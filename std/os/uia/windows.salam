@@ -1,0 +1,696 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package uia
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    import mem
+    import str
+
+    extern:
+        func LoadLibraryA(name: str): void*
+        func GetProcAddress(module: void*, name: str): void*
+        func MultiByteToWideChar(page: u32, flags: u32, text: str, n: i32, out: void*, size: i32): i32
+        func WideCharToMultiByte(
+            page: u32,
+            flags: u32,
+            text: void*,
+            n: i32,
+            out: void*,
+            size: i32,
+            def: void*,
+            used: void*
+        ): i32
+    end
+
+    const _INVOKE := 10000
+    const _VALUE := 10002
+    const _EXPAND := 10005
+    const _SELECTION_ITEM := 10010
+    const _TOGGLE := 10015
+    const _SCROLL_ITEM := 10017
+    const _TIMED_OUT := 0x80131505 as u32
+
+    mut _automation := null as void*
+    mut _walker := null as void*
+    mut _elements := Vector {} as Vector<usize>
+    mut _generations := Vector {} as Vector<int>
+    mut _free_slots := Vector {} as Vector<int>
+
+    struct _Search:
+        pub role: int = 0
+        pub name: str = ""
+        pub seen: int = 0
+        pub deadline: u64 = 0 as u64
+        pub limit: str = ""
+        pub failed: i32 = 0 as i32
+        pub cut: bool = false
+    end
+
+    func _proc(library: str, name: str): void*:
+        module := LoadLibraryA(library)
+        ret module == null ? null as void* : GetProcAddress(module, name)
+    end
+
+    func _ticks(): u64:
+        f := _proc("kernel32.dll", "GetTickCount64") as extern stdcall func () u64
+        ret f()
+    end
+
+    func _slot(object: void*, n: int): void*:
+        table := (object as usize*)[0] as usize*
+        ret table[n] as void*
+    end
+
+    func _release(object: void*):
+        if object != null:
+            f := _slot(object, 2) as extern stdcall func (void*) u32
+            _r := f(object)
+        end
+    end
+
+    func _add_ref(object: void*):
+        f := _slot(object, 1) as extern stdcall func (void*) u32
+        _r := f(object)
+    end
+
+    func _guid(text: str): void*:
+        out := mem.AllocateZeroed(16 as u64)
+        parse := _proc("ole32.dll", "CLSIDFromString")
+        if parse != null:
+            wide := _wide(text)
+            f := parse as extern stdcall func (void*, void*) i32
+            _r := f(wide, out)
+            mem.Free(wide)
+        end
+        ret out
+    end
+
+    func _wide(text: str): void*:
+        n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, null, 0 as i32)
+        buffer := mem.AllocateZeroed(((n + 1) * 2) as u64)
+        _w := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, buffer, n)
+        ret buffer
+    end
+
+    func _take(cell: void*): void*:
+        out := (cell as usize*)[0] as void*
+        mem.Free(cell)
+        ret out
+    end
+
+    func _create(class_id: str): void*:
+        make := _proc("ole32.dll", "CoCreateInstance")
+        if make == null:
+            ret null
+        end
+        kind := _guid(class_id)
+        face := _guid("{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}")
+        cell := mem.AllocateZeroed(8 as u64)
+        f := make as extern stdcall func (void*, void*, u32, void*, void*) i32
+        result := f(kind, null, 1 as u32, face, cell)
+        mem.Free(face)
+        mem.Free(kind)
+        out := _take(cell)
+        ret result >= 0 ? out : null
+    end
+
+    func _ready(): bool:
+        if _automation != null:
+            ret true
+        end
+        found := _proc("ole32.dll", "CoInitializeEx")
+        if found == null:
+            ret _fail("NotSupportedError")
+        end
+        start := found as extern stdcall func (void*, u32) i32
+        _r := start(null, 0 as u32)
+        mut automation := _create("{E22AD333-B25F-460C-83D0-0581107395C9}")
+        if automation == null:
+            automation = _create("{FF48DBA4-60EF-4201-AA87-54103EEF594E}")
+        end
+        if automation == null:
+            ret _fail("NotSupportedError")
+        end
+        cell := mem.AllocateZeroed(8 as u64)
+        walker_of := _slot(automation, 14) as extern stdcall func (void*, void*) i32
+        result := walker_of(automation, cell)
+        walker := _take(cell)
+        if result < 0 or walker == null:
+            _release(automation)
+            ret _fail("NotSupportedError")
+        end
+        _automation = automation
+        _walker = walker
+        _os_limits()
+        ret true
+    end
+
+    func _os_limits():
+        if _automation == null:
+            ret
+        end
+        cell := mem.AllocateZeroed(8 as u64)
+        face := _guid("{34723AFF-0C9D-49D0-9896-7AB52DF8CD8A}")
+        query := _slot(_automation, 0) as extern stdcall func (void*, void*, void*) i32
+        result := query(_automation, face, cell)
+        mem.Free(face)
+        second := _take(cell)
+        if result >= 0 and second != null:
+            connection := _slot(second, 61) as extern stdcall func (void*, u32) i32
+            _c := connection(second, _milliseconds as u32)
+            transaction := _slot(second, 63) as extern stdcall func (void*, u32) i32
+            _t := transaction(second, _milliseconds as u32)
+            _release(second)
+        end
+    end
+
+    func _check(result: i32): bool:
+        if result >= 0:
+            ret _done()
+        end
+        code := result as u32
+        if code == (0x80070005 as u32):
+            ret _fail("NotAllowedError")
+        end
+        if code == (0x80040201 as u32):
+            ret _fail("NotFoundError")
+        end
+        if code == (0x80040200 as u32):
+            ret _fail("InvalidStateError")
+        end
+        if code == (0x80131505 as u32):
+            ret _fail("TimeoutError")
+        end
+        ret _fail("OperationError")
+    end
+
+    func _keep(pointer: void*): Element:
+        mut slot := 0
+        if _free_slots.Len() > 0:
+            slot = _free_slots.Get(_free_slots.Len() - 1)
+            _free_slots.RemoveAt(_free_slots.Len() - 1)
+            _elements.Set(slot, pointer as usize)
+        else:
+            slot = _elements.Len()
+            _elements.Push(pointer as usize)
+            _generations.Push(1)
+        end
+        ret Element { id = ((_generations.Get(slot) as i64) << (32 as i64)) | ((slot + 1) as i64) }
+    end
+
+    func _index(element: Element): int:
+        ret ((element.id & (0xFFFFFFFF as i64)) as int) - 1
+    end
+
+    func _pointer(element: Element): void*:
+        slot := _index(element)
+        if slot < 0 or slot >= _elements.Len() or
+            _generations.Get(slot) != ((element.id >> (32 as i64)) as int) or
+            _elements.Get(slot) == (0 as usize):
+            _error = "NotFoundError"
+            ret null
+        end
+        ret _elements.Get(slot) as void*
+    end
+
+    func _os_free(element: Element):
+        pointer := _pointer(element)
+        if pointer != null:
+            slot := _index(element)
+            _release(pointer)
+            _elements.Set(slot, 0 as usize)
+            _generations.Set(slot, _generations.Get(slot) + 1)
+            _free_slots.Push(slot)
+        end
+        _error = ""
+    end
+
+    func _os_supported(): bool:
+        before := _error
+        out := _ready()
+        _error = before
+        ret out
+    end
+
+    func _os_window(id: i64): Element:
+        if not _ready():
+            ret Element {}
+        end
+        if id == (0 as i64):
+            _error = "NotFoundError"
+            ret Element {}
+        end
+        cell := mem.AllocateZeroed(8 as u64)
+        from := _slot(_automation, 6) as extern stdcall func (void*, void*, void*) i32
+        result := from(_automation, id as void*, cell)
+        pointer := _take(cell)
+        if result < 0 or pointer == null:
+            _r := _check(result)
+            if result >= 0:
+                _error = "NotFoundError"
+            end
+            ret Element {}
+        end
+        _error = ""
+        ret _keep(pointer)
+    end
+
+    func _os_found(element: Element): bool:
+        before := _error
+        out := _pointer(element) != null
+        _error = before
+        ret out
+    end
+
+    func _flag(pointer: void*, n: int, out &: bool): i32:
+        cell := mem.AllocateZeroed(4 as u64) as i32*
+        f := _slot(pointer, n) as extern stdcall func (void*, i32*) i32
+        result := f(pointer, cell)
+        out = cell[0] != (0 as i32)
+        mem.Free(cell as void*)
+        ret result
+    end
+
+    func _boolean(element: Element, n: int): bool:
+        pointer := _pointer(element)
+        if pointer == null:
+            ret false
+        end
+        mut out := false
+        ok := _check(_flag(pointer, n, out))
+        ret ok and out
+    end
+
+    func _os_enabled(element: Element): bool:
+        ret _boolean(element, 28)
+    end
+
+    func _os_focused(element: Element): bool:
+        ret _boolean(element, 26)
+    end
+
+    func _os_password(element: Element): bool:
+        ret _boolean(element, 35)
+    end
+
+    func _bstr(text: void*): str:
+        if text == null:
+            ret str.Clone("")
+        end
+        length := _proc("oleaut32.dll", "SysStringLen") as extern stdcall func (void*) u32
+        count := length(text) as int
+        mut out := ""
+        if count > 0:
+            size := WideCharToMultiByte(
+                65001 as u32, 0 as u32, text, count, null, 0 as i32, null, null
+            )
+            buffer := mem.AllocateZeroed((size + 1) as u64)
+            _w := WideCharToMultiByte(
+                65001 as u32, 0 as u32, text, count, buffer, size, null, null
+            )
+            out = str.Clone(buffer as str)
+            mem.Free(buffer)
+        else:
+            out = str.Clone("")
+        end
+        free := _proc("oleaut32.dll", "SysFreeString") as extern stdcall func (void*)
+        free(text)
+        ret out
+    end
+
+    func _read_text(pointer: void*, n: int): str:
+        cell := mem.AllocateZeroed(8 as u64)
+        f := _slot(pointer, n) as extern stdcall func (void*, void*) i32
+        result := f(pointer, cell)
+        text := _take(cell)
+        ok := _check(result)
+        out := _bstr(text)
+        ret ok ? out : ""
+    end
+
+    func _text(element: Element, n: int): str:
+        pointer := _pointer(element)
+        if pointer == null:
+            ret str.Clone("")
+        end
+        ret _read_text(pointer, n)
+    end
+
+    func _os_name(element: Element): str:
+        ret _text(element, 23)
+    end
+
+    func _os_automation_id(element: Element): str:
+        ret _text(element, 29)
+    end
+
+    func _role_number(pointer: void*): int:
+        cell := mem.AllocateZeroed(4 as u64) as i32*
+        f := _slot(pointer, 21) as extern stdcall func (void*, i32*) i32
+        result := f(pointer, cell)
+        kind := cell[0]
+        mem.Free(cell as void*)
+        if not _check(result) or kind < 50000 or kind > 50040:
+            ret 0
+        end
+        ret kind - 49999
+    end
+
+    func _os_role(element: Element): Role:
+        pointer := _pointer(element)
+        if pointer == null:
+            ret Role.Any
+        end
+        ret _role_number(pointer) as Role
+    end
+
+    func _os_bounds(element: Element): Bounds:
+        pointer := _pointer(element)
+        if pointer == null:
+            ret Bounds {}
+        end
+        context := _proc("user32.dll", "SetThreadDpiAwarenessContext")
+        mut previous := null as void*
+        if context != null:
+            set := context as extern stdcall func (void*) void*
+            previous = set(-4 as i64 as void*)
+        end
+        rect := mem.AllocateZeroed(16 as u64) as i32*
+        f := _slot(pointer, 43) as extern stdcall func (void*, i32*) i32
+        result := f(pointer, rect)
+        metric := _proc("user32.dll", "GetSystemMetrics") as extern stdcall func (i32) i32
+        mut out := Bounds {}
+        if _check(result) and rect[2] > rect[0] and rect[3] > rect[1]:
+            out = Bounds {
+                x = rect[0] - metric(76 as i32),
+                y = rect[1] - metric(77 as i32),
+                width = rect[2] - rect[0],
+                height = rect[3] - rect[1]
+            }
+        end
+        mem.Free(rect as void*)
+        if previous != null:
+            restore := context as extern stdcall func (void*) void*
+            _old := restore(previous)
+        end
+        ret out
+    end
+
+    func _pattern_face(id: int): str:
+        names := [
+            "{FB377FBE-8EA6-46D5-9C73-6499642D3059}", "{A94CD8B1-0844-4CD6-9D2D-640537AB39E9}",
+            "{619BE086-1F4E-4EE4-BAFA-210128738730}", "{A8EFA66A-0FDA-421A-9194-38021F3578EA}",
+            "{94CF8058-9B8D-4AB9-8BFD-4CD0A33C8C70}", "{B488300F-D015-4F19-9C29-BB595E3645EF}"
+        ]
+        ids := [_INVOKE, _VALUE, _EXPAND, _SELECTION_ITEM, _TOGGLE, _SCROLL_ITEM]
+        mut out := ""
+        repeat len(ids) in i:
+            if ids[i] == id:
+                out = names[i]
+            end
+        end
+        ret out
+    end
+
+    func _pattern(pointer: void*, id: int): void*:
+        cell := mem.AllocateZeroed(8 as u64)
+        face := _guid(_pattern_face(id))
+        f := _slot(pointer, 14) as extern stdcall func (void*, i32, void*, void*) i32
+        result := f(pointer, id, face, cell)
+        mem.Free(face)
+        out := _take(cell)
+        if result == (0x80004002 as u32 as i32):
+            _release(out)
+            _error = "NotSupportedError"
+            ret null
+        end
+        if not _check(result):
+            _release(out)
+            ret null
+        end
+        if out == null:
+            _error = "NotSupportedError"
+        end
+        ret out
+    end
+
+    func _os_value(element: Element): str:
+        pointer := _pointer(element)
+        if pointer == null:
+            ret str.Clone("")
+        end
+        mut password := false
+        if not _check(_flag(pointer, 35, password)):
+            ret str.Clone("")
+        end
+        if password:
+            _error = "NotAllowedError"
+            ret str.Clone("")
+        end
+        pattern := _pattern(pointer, _VALUE)
+        if pattern == null:
+            ret str.Clone("")
+        end
+        out := _read_text(pattern, 4)
+        _release(pattern)
+        ret out
+    end
+
+    func _os_set_value(element: Element, value: str): bool:
+        pointer := _pointer(element)
+        if pointer == null:
+            ret false
+        end
+        pattern := _pattern(pointer, _VALUE)
+        if pattern == null:
+            ret false
+        end
+        wide := _wide(value)
+        alloc := _proc(
+            "oleaut32.dll", "SysAllocString"
+        ) as extern stdcall func (void*) void*
+        text := alloc(wide)
+        mem.Free(wide)
+        f := _slot(pattern, 3) as extern stdcall func (void*, void*) i32
+        result := f(pattern, text)
+        free := _proc("oleaut32.dll", "SysFreeString") as extern stdcall func (void*)
+        free(text)
+        _release(pattern)
+        ret _check(result)
+    end
+
+    func _act(element: Element, id: int): bool:
+        pointer := _pointer(element)
+        if pointer == null:
+            ret false
+        end
+        pattern := _pattern(pointer, id)
+        if pattern == null:
+            ret false
+        end
+        f := _slot(pattern, 3) as extern stdcall func (void*) i32
+        result := f(pattern)
+        _release(pattern)
+        ret _check(result)
+    end
+
+    func _os_invoke(element: Element): bool:
+        ret _act(element, _INVOKE)
+    end
+
+    func _os_toggle(element: Element): bool:
+        ret _act(element, _TOGGLE)
+    end
+
+    func _os_select(element: Element): bool:
+        ret _act(element, _SELECTION_ITEM)
+    end
+
+    func _os_expand(element: Element): bool:
+        ret _act(element, _EXPAND)
+    end
+
+    func _os_scroll_into_view(element: Element): bool:
+        ret _act(element, _SCROLL_ITEM)
+    end
+
+    func _note(search &: _Search, result: i32):
+        if search.failed >= (0 as i32):
+            search.failed = result
+        end
+        if (result as u32) == _TIMED_OUT:
+            search.limit = "TimeoutError"
+        end
+    end
+
+    func _step(pointer: void*, n: int, search &: _Search): void*:
+        cell := mem.AllocateZeroed(8 as u64)
+        f := _slot(_walker, n) as extern stdcall func (void*, void*, void*) i32
+        result := f(_walker, pointer, cell)
+        out := _take(cell)
+        if result < (0 as i32):
+            _note(search, result)
+            _release(out)
+            ret null
+        end
+        ret out
+    end
+
+    func _closed(pointer: void*, search &: _Search): bool:
+        mut password := false
+        result := _flag(pointer, 35, password)
+        if result < (0 as i32):
+            _note(search, result)
+            ret true
+        end
+        ret password
+    end
+
+    func _spent(search &: _Search): bool:
+        if search.limit == "":
+            if search.seen >= _count:
+                search.limit = "QuotaExceededError"
+            else _ticks() >= search.deadline:
+                search.limit = "TimeoutError"
+            end
+        end
+        ret search.limit != ""
+    end
+
+    func _matches(pointer: void*, search &: _Search): bool:
+        if search.role != 0:
+            cell := mem.AllocateZeroed(4 as u64) as i32*
+            kind_of := _slot(pointer, 21) as extern stdcall func (void*, i32*) i32
+            result := kind_of(pointer, cell)
+            kind := cell[0]
+            mem.Free(cell as void*)
+            if result < (0 as i32):
+                _note(search, result)
+                ret false
+            end
+            if kind - 49999 != search.role:
+                ret false
+            end
+        end
+        if search.name == "":
+            ret true
+        end
+        cell := mem.AllocateZeroed(8 as u64)
+        name_of := _slot(pointer, 23) as extern stdcall func (void*, void*) i32
+        result := name_of(pointer, cell)
+        text := _bstr(_take(cell))
+        if result < (0 as i32):
+            _note(search, result)
+            ret false
+        end
+        ret text == search.name
+    end
+
+    func _search(pointer: void*, depth: int, search &: _Search): void*:
+        if _closed(pointer, search):
+            ret null
+        end
+        mut child := _step(pointer, 4, search)
+        until child != null:
+            if _spent(search):
+                _release(child)
+                ret null
+            end
+            search.seen++
+            if _matches(child, search):
+                ret child
+            end
+            if search.limit != "":
+                _release(child)
+                ret null
+            end
+            if depth < _depth:
+                found := _search(child, depth + 1, search)
+                if found != null or search.limit != "":
+                    _release(child)
+                    ret found
+                end
+            else:
+                below := _step(child, 4, search)
+                if below != null:
+                    search.cut = true
+                    _release(below)
+                end
+            end
+            next := _step(child, 6, search)
+            _release(child)
+            child = next
+        end
+        ret null
+    end
+
+    func _report(search: _Search, otherwise: str):
+        if search.limit != "":
+            _error = search.limit
+        else search.cut:
+            _error = "QuotaExceededError"
+        else search.failed < (0 as i32):
+            _r := _check(search.failed)
+        else:
+            _error = otherwise
+        end
+    end
+
+    func _os_find(root: Element, role: Role, name: str): Element:
+        pointer := _pointer(root)
+        if pointer == null:
+            ret Element {}
+        end
+        mut search := _Search {
+            role = role as int, name = name, deadline = _ticks() + (_milliseconds as u64)
+        }
+        found := _search(pointer, 1, search)
+        if found == null:
+            _report(search, "NotFoundError")
+            ret Element {}
+        end
+        _error = ""
+        ret _keep(found)
+    end
+
+    func _os_children(element: Element): Vector<Element>:
+        mut out := Vector {} as Vector<Element>
+        pointer := _pointer(element)
+        if pointer == null:
+            ret out
+        end
+        mut password := false
+        if not _check(_flag(pointer, 35, password)):
+            ret out
+        end
+        if password:
+            _error = "NotAllowedError"
+            ret out
+        end
+        mut search := _Search { deadline = _ticks() + (_milliseconds as u64) }
+        mut child := _step(pointer, 4, search)
+        until child != null:
+            if _spent(search):
+                _release(child)
+                break
+            end
+            search.seen++
+            next := _step(child, 6, search)
+            out.Push(_keep(child))
+            child = next
+        end
+        _report(search, "")
+        ret out
+    end
+end

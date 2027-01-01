@@ -127,6 +127,7 @@ mut g_lo_csp_types := Vector {} as Vector<str>
 mut g_lo_takes_drops := false
 mut g_lo_live_used := false
 mut g_lo_live_types := Vector {} as Vector<str>
+mut g_lo_policy_used := false
 mut g_lo_live_nums := Vector {} as Vector<str>
 
 func lo_csp_note(
@@ -346,7 +347,13 @@ end
 func lo_ev_note_live(ei: int, name: str):
     ai := lo_ev_attr_id(ei, name)
     out := ai < 0 ? "" : sm.LayoutAttrOut(ai)
-    each t in ["focusin", "focusout", "viewenter", "viewleave"]:
+    if str.Equals(out, "onsecuritypolicyviolation"):
+        g_lo_policy_used = true
+    end
+    each t in [
+        "focusin", "focusout", "viewenter", "viewleave", "transitionrun", "transitionstart",
+        "transitioncancel"
+    ]:
         if str.Equals(out, "on" + t) and lo_bind_name_index(g_lo_live_types, t) < 0:
             g_lo_live_types.Push(t)
         end
@@ -859,6 +866,18 @@ pub func CspHandlerAttr(out: str, text: str): str:
     ret K_LO_CSP_ATTR + str.Substr(out, 2, str.Len(out) - 2)
 end
 
+// A blocked image or script is reported on the document, which has no attributes.
+// The page hears it on its body.
+pub func PolicyScript(): str:
+    if not g_lo_policy_used:
+        ret ""
+    end
+    ret `document.addEventListener("securitypolicyviolation", function (e) {
+    if (e.target === document && document.body) { document.body.dispatchEvent(new SecurityPolicyViolationEvent(e.type, e)); }
+});
+`
+end
+
 pub func DropScript(): str:
     if not g_lo_takes_drops:
         ret ""
@@ -874,6 +893,11 @@ pub func DropScript(): str:
     s += "            }\n"
     s += "        }\n"
     s += "    });\n"
+    s += "});\n"
+    // some browsers start no drag while there is no data to carry
+    s += "document.addEventListener(\"dragstart\", function (e) {\n"
+    s += "    var d = e.dataTransfer;\n"
+    s += "    if (d && !d.types.length) { d.setData(\"text/plain\", \"\"); }\n"
     s += "});\n"
     ret s
 end
@@ -917,8 +941,22 @@ pub func LiveScript(): str:
     end
     s += `(function () {
     var d = document;
-    var names = ["focused", "paused", "in-view"];
-    var any = "[data-focused],[data-paused],[data-in-view]";
+    var names = ["focused", "paused", "in-view", "opened"];
+    var any = "[data-focused],[data-paused],[data-in-view],[data-opened]";
+    function door(el, on) {
+        var ds = el.hasAttribute("data-overlay") && window.salamDsDialog;
+        if (el.tagName !== "DIALOG") { el.open = on; }
+        else if (on && !el.open) { if (ds) { ds.open(el); } else { el.showModal(); } }
+        else if (!on && el.open) { if (ds) { ds.close(el); } else { el.close(); } }
+    }
+    "ds-open toggle close".split(" ").forEach(function (t) {
+        d.addEventListener(t, function (e) {
+            var el = e.target, v = el.open ? "1" : "0";
+            if (!el.hasAttribute || !el.hasAttribute("data-opened") || el.__salam_opened === v) { return; }
+            el.__salam_opened = v;
+            el.dispatchEvent(new CustomEvent(el.open ? "liveopened" : "liveclosed"));
+        }, true);
+    });
 `
     if views:
         s += `    any += ",[onviewenter],[onviewleave],[` + K_LO_CSP_ATTR + `viewenter],[` + K_LO_CSP_ATTR + `viewleave]";
@@ -947,6 +985,8 @@ pub func LiveScript(): str:
                 var has = d.activeElement === el;
                 if (on && !has) { el.focus(); }
                 if (!on && has && old && d.hasFocus()) { el.blur(); }
+            } else if (k === "opened") {
+                door(el, on);
             } else if (k === "in-view") {
                 if (on && !el.__salam_seen) { el.scrollIntoView({ block: "nearest", inline: "nearest" }); }
             } else if (on) {
@@ -966,7 +1006,7 @@ pub func LiveScript(): str:
         list.forEach(function (m) {
             if (m.type === "attributes") { look(m.target); } else { m.addedNodes.forEach(all); }
         });
-    }).observe(d, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-focused", "data-paused", "data-in-view"] });
+    }).observe(d, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-focused", "data-paused", "data-in-view", "data-opened"] });
     all(d.documentElement);
 })();
 `
@@ -994,7 +1034,7 @@ pub func CspScript(): str:
         s += "\"" + g_lo_csp_types.Get(j) + "\""
     end
     s += "];\n"
-    s += "var __salam_csp_nb = \"abort blur error focus load mouseenter mouseleave pointerenter pointerleave scroll toggle unload loadstart loadeddata loadedmetadata canplay canplaythrough play playing pause ended emptied stalled suspend waiting seeked seeking timeupdate volumechange ratechange durationchange progress resize viewenter viewleave livescrolltop livescrollstart liveselectionstart liveselectionend liveplayposition livevolume\";\n"
+    s += "var __salam_csp_nb = \"abort blur error focus load mouseenter mouseleave pointerenter pointerleave scroll toggle unload loadstart loadeddata loadedmetadata canplay canplaythrough play playing pause ended emptied stalled suspend waiting seeked seeking timeupdate volumechange ratechange durationchange progress resize viewenter viewleave livescrolltop livescrollstart liveselectionstart liveselectionend liveplayposition livevolume liveopened liveclosed\";\n"
     s += "__salam_csp_t.forEach(function (t) {\n"
     s += "    var attr = \"" + K_LO_CSP_ATTR + "\" + t;\n"
     s += "    var cap = (\" \" + __salam_csp_nb + \" \").indexOf(\" \" + t + \" \") >= 0;\n"

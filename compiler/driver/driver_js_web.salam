@@ -1,0 +1,246 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package driver
+
+import mem
+import str
+
+const K_WEB_LIVE := "ui__web_live"
+const K_WEB_LIVE_IF := "if (ui__web_live()) {"
+const K_WEB_ONLY_IF := "if (ui__web_native_only("
+const K_WEB_ELSE := " else {"
+const K_WEB_READY := "ui__e.ready = true"
+
+// WebHalves holds the functions that js_web_only changed: their places, the texts
+// they had, and the new texts, to free once the page is written.
+struct WebHalves:
+    pub at: Vector<int> = Vector {}
+    pub old: Vector<str> = Vector {}
+    pub made: Vector<str> = Vector {}
+end
+
+func web_starts(text: str, n: int, i: int, part: str): bool:
+    size := str.Len(part)
+    if i + size > n:
+        ret false
+    end
+    repeat size in k:
+        if byte_at(text, i + k) != byte_at(part, k):
+            ret false
+        end
+    end
+    ret true
+end
+
+// web_block_end gives the place of the brace that closes the one at 'from', and
+// tells if a 'return' stands in the block itself, outside any block in it.
+func web_block_end(text: str, n: int, from: int, returns &: bool): int:
+    mut depth := 0
+    mut quote := 0
+    mut fresh := false
+    mut i := from
+    until i < n:
+        c := byte_at(text, i)
+        if quote != 0:
+            if c == 92:
+                i++
+            else c == quote:
+                quote = 0
+            end
+            i++
+            continue
+        end
+        if fresh and depth == 1 and web_starts(text, n, i, "return") and not js_word_byte(
+            byte_at(text, i + 6)
+        ):
+            returns = true
+        end
+        if c > 32:
+            fresh = c == 59 or c == 123 or c == 125
+        end
+        if c == 34 or c == 39 or c == 96:
+            quote = c
+        else c == 123 or c == 40 or c == 91:
+            depth++
+        else c == 125 or c == 41 or c == 93:
+            depth--
+            if depth == 0:
+                ret i
+            end
+        end
+        i++
+    end
+    ret -1
+end
+
+// web_cut keeps the browser's half of a function of gui.ui: what comes after
+// 'if (ui__web_live()) { ... return; }' runs only when a native window is open.
+// So does its 'else'. The result is "" when the function has no such half.
+func web_cut(text: str): str:
+    if not str.Contains(text, K_WEB_LIVE_IF) and not str.Contains(text, K_WEB_ONLY_IF):
+        ret ""
+    end
+    n := str.Len(text)
+    mut i := str.IndexOf(text, "{")
+    if i < 0:
+        ret ""
+    end
+    i++
+    until i < n:
+        c := byte_at(text, i)
+        if web_starts(text, n, i, K_WEB_LIVE_IF):
+            from := i + str.Len(K_WEB_LIVE_IF) - 1
+            mut returns := false
+            last := web_block_end(text, n, from, returns)
+            if last < 0:
+                ret ""
+            end
+            if returns:
+                head := str.Substr(text, 0, i)
+                inner := str.Substr(text, from, last - from + 1)
+                out := head + inner + "}\n"
+                mem.Free(head as void*)
+                mem.Free(inner as void*)
+                ret out
+            end
+            if web_starts(text, n, last + 1, K_WEB_ELSE):
+                other := web_block_end(text, n, last + str.Len(K_WEB_ELSE), returns)
+                if other < 0:
+                    ret ""
+                end
+                head := str.Substr(text, 0, last + 1)
+                rest := str.Substr(text, other + 1, n - other - 1)
+                out := head + rest
+                mem.Free(head as void*)
+                mem.Free(rest as void*)
+                ret out
+            end
+            i = last + 1
+            continue
+        end
+        if web_starts(text, n, i, K_WEB_ONLY_IF):
+            mut skip := false
+            stop := web_block_end(text, n, i + 3, skip)
+            if stop < 0 or stop + 2 >= n or byte_at(text, stop + 2) != 123:
+                ret ""
+            end
+            mut returns := false
+            last := web_block_end(text, n, stop + 2, returns)
+            if last < 0:
+                ret ""
+            end
+            if returns:
+                head := str.Substr(text, 0, last + 1)
+                out := head + "}\n"
+                mem.Free(head as void*)
+                ret out
+            end
+            i = last + 1
+            continue
+        end
+        if c == 34 or c == 39 or c == 96 or c == 123 or c == 40 or c == 91:
+            mut skip := false
+            stop := web_skip(text, n, i, skip)
+            if stop < 0:
+                ret ""
+            end
+            i = stop
+        end
+        i++
+    end
+    ret ""
+end
+
+func web_skip(text: str, n: int, at: int, returns &: bool): int:
+    c := byte_at(text, at)
+    if c == 123 or c == 40 or c == 91:
+        ret web_block_end(text, n, at, returns)
+    end
+    mut i := at + 1
+    until i < n:
+        b := byte_at(text, i)
+        if b == 92:
+            i++
+        else b == c:
+            ret i
+        end
+        i++
+    end
+    ret -1
+end
+
+// js_web_only drops the native window engine of gui.ui from a page. A page that
+// never opens a native window always takes the browser's half of each function,
+// so the other half, and all it needs, is left out.
+func js_web_only(names: Vector<str>, texts &: Vector<str>, first: int, halves &: WebHalves):
+    mut live := -1
+    repeat names.Len() - first in k:
+        if str.Equals(names.Get(first + k), K_WEB_LIVE):
+            live = first + k
+        end
+    end
+    if live < 0:
+        ret
+    end
+    repeat names.Len() - first in k:
+        i := first + k
+        if i == live or not str.StartsWith(names.Get(i), "ui_"):
+            continue
+        end
+        half := web_cut(texts.Get(i))
+        if str.Len(half) > 0:
+            halves.at.Push(i)
+            halves.old.Push(texts.Get(i))
+            halves.made.Push(half)
+            texts.Set(i, half)
+        end
+    end
+    halves.at.Push(live)
+    halves.old.Push(texts.Get(live))
+    texts.Set(live, "function ui__web_live(){return true;}")
+end
+
+// js_web_undo puts the native halves back when the page can open the engine, like
+// with ui.RenderPage. Then it tells to mark the used functions again.
+func js_web_undo(texts &: Vector<str>, used &: Vector<int>, halves &: WebHalves): bool:
+    if halves.at.Len() == 0:
+        ret false
+    end
+    mut opens := false
+    repeat texts.Len() in i:
+        if used.Get(i) != 0 and str.Contains(texts.Get(i), K_WEB_READY):
+            opens = true
+            break
+        end
+    end
+    if not opens:
+        ret false
+    end
+    repeat halves.at.Len() in k:
+        texts.Set(halves.at.Get(k), halves.old.Get(k))
+    end
+    halves.at.Clear()
+    halves.old.Clear()
+    repeat used.Len() in i:
+        used.Set(i, 0)
+    end
+    ret true
+end
+
+func js_web_free(halves &: WebHalves):
+    free_all(halves.made)
+    halves.at.Free()
+    halves.old.Free()
+    halves.made.Free()
+end

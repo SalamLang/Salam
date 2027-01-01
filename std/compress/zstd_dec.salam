@@ -89,6 +89,10 @@ struct _Zd:
     pub lit: u8*
     pub litp: u8*
     pub nlit: int
+    pub lroom: int
+    pub llw: u64*
+    pub offw: u64*
+    pub mlw: u64*
     pub wt: u8*
     pub r1: int
     pub r2: int
@@ -108,15 +112,40 @@ struct _ZBr:
     pub pos: int
 end
 
+if SALAM_JS or not (SALAM_ARCH_X64 or SALAM_ARCH_ARM64):
+    inline func _zs_wide(): bool: ret false end
+    inline func _zb_word(_r: _ZBr): u64: ret 0 end
+    inline func _zs_copy16(dst: u8*, src: u8*): mem.Copy(dst as void*, src as void*, 16) end
+else:
+    inline func _zs_wide(): bool: ret true end
+
+    inline func _zb_word(r &: _ZBr): u64:
+        top := (r.pos + 7) >> 3
+        ret ((r.p as i64 + (top as i64) - 8) as u64*)[0] << ((top * 8 - r.pos) as u64)
+    end
+
+    inline func _zs_copy16(dst: u8*, src: u8*):
+        from := src as u64*
+        into := dst as u64*
+        into[0] = from[0]
+        into[1] = from[1]
+    end
+end
+
+inline func _zs_at(p: u8*, i: int): u8*:
+    ret ((p as i64) + (i as i64)) as u8*
+end
+
 func _zd_new(dict: void*, dn: int): _Zd:
+    tables := mem.Allocate(18432 as u64) as u8*
     ret _Zd {
         huf = mem.Allocate(8192 as u64) as u32*,
         hbits = 0
-        ll = mem.Allocate(2048 as u64) as u32*,
+        ll = tables as u32*,
         llog = -1
-        off = mem.Allocate(2048 as u64) as u32*,
+        off = _zs_at(tables, 2048) as u32*,
         olog = -1
-        ml = mem.Allocate(2048 as u64) as u32*,
+        ml = _zs_at(tables, 4096) as u32*,
         mlog = -1
         ftmp = mem.Allocate(
             512 as u64
@@ -133,6 +162,10 @@ func _zd_new(dict: void*, dn: int): _Zd:
         ) as u8*
         litp = null as u8*,
         nlit = 0
+        lroom = 0
+        llw = _zs_at(tables, 6144) as u64*,
+        offw = _zs_at(tables, 10240) as u64*,
+        mlw = _zs_at(tables, 14336) as u64*
         wt = mem.Allocate(512 as u64) as u8*
         r1 = 1,
         r2 = 4,
@@ -151,18 +184,12 @@ end
 func _zd_free(d &: _Zd):
     mem.Free(d.huf as void*)
     mem.Free(d.ll as void*)
-    mem.Free(d.off as void*)
-    mem.Free(d.ml as void*)
     mem.Free(d.ftmp as void*)
     mem.Free(d.norm as void*)
     mem.Free(d.nxt as void*)
     mem.Free(d.spr as void*)
     mem.Free(d.lit as void*)
     mem.Free(d.wt as void*)
-end
-
-inline func _zs_at(p: u8*, i: int): u8*:
-    ret ((p as i64) + (i as i64)) as u8*
 end
 
 func _zs_hb(x: int): int:
@@ -224,6 +251,8 @@ inline func _zb_read(r &: _ZBr, n: int): int:
     r.pos -= n
     ret v
 end
+
+inline func _zs_take(word: u64, n: int): u64: ret (word >> 1) >> ((63 - n) as u64) end
 
 func _zs_fbits(p: u8*, n: int, bp: int, k: int): int:
     mut v := 0 as i64
@@ -350,6 +379,23 @@ func _zs_build_dt(d &: _Zd, tbl: u32*, log: int, nsym: int): bool:
         tbl[u] = (s | (nb << 8) | (base << 16)) as u32
     end
     ret true
+end
+
+func _zs_widen(from: u32*, wide: u64*, log: int, which: int):
+    repeat 1 << log in i:
+        e := from[i] as u64
+        sym := (e & 255) as int
+        mut base := (1 as u64) << ((sym & 31) as u64)
+        mut bits := sym & 31
+        if which == 0:
+            base = _ZS_LL_BASE[sym] as u64
+            bits = _ZS_LL_BITS[sym]
+        else which == 2:
+            base = _ZS_ML_BASE[sym] as u64
+            bits = _ZS_ML_BITS[sym]
+        end
+        wide[i] = base | ((bits as u64) << 32) | (((e >> 8) & 255) << 40) | ((e >> 16) << 48)
+    end
 end
 
 func _zs_predef(d &: _Zd, tbl: u32*, which: int): int:
@@ -492,18 +538,67 @@ func _zs_huf_read(d &: _Zd, p: u8*, n: int): int:
     ret used
 end
 
-func _zs_huf_stream(d &: _Zd, p: u8*, n: int, dst: u8*, cnt: int): bool:
-    mut r := _ZBr { p = null as u8*, pos = 0 }
-    if not _zb_init(r, p, n):
-        ret false
+inline func _zs_huf_five(huf: u32*, drop: u64, r &: _ZBr, dst: u8*, i: int):
+    mut word := _zb_word(r)
+    mut used := 0
+    repeat 5 in k:
+        e := huf[word >> drop] as int
+        dst[i + k] = e as u8
+        word <<= (e >> 8) as u64
+        used += e >> 8
     end
+    r.pos -= used
+end
+
+func _zs_huf_rest(d &: _Zd, r &: _ZBr, dst: u8*, from: int, cnt: int): bool:
+    huf := d.huf
     mb := d.hbits
-    repeat cnt in i:
-        e := d.huf[_zb_peek(r, mb)] as int
+    drop := (64 - mb) as u64
+    mut i := from
+    until _zs_wide() and i + 5 <= cnt and r.pos > 56:
+        _zs_huf_five(huf, drop, r, dst, i)
+        i += 5
+    end
+    until i < cnt:
+        e := huf[_zb_peek(r, mb)] as int
         dst[i] = (e & 255) as u8
         r.pos -= e >> 8
+        i++
     end
     ret r.pos == 0
+end
+
+func _zs_huf_stream(d &: _Zd, p: u8*, n: int, dst: u8*, cnt: int): bool:
+    mut r := _ZBr { p = null as u8*, pos = 0 }
+    if not _zb_init(r, p, n): ret false end
+    ret _zs_huf_rest(d, r, dst, 0, cnt)
+end
+
+func _zs_huf_four(d &: _Zd, q: u8*, s1: int, s2: int, s3: int, s4: int, seg: int, last: int): bool:
+    mut a := _ZBr { p = null as u8*, pos = 0 }
+    mut b := _ZBr { p = null as u8*, pos = 0 }
+    mut c := _ZBr { p = null as u8*, pos = 0 }
+    mut e := _ZBr { p = null as u8*, pos = 0 }
+    if not _zb_init(a, _zs_at(q, 6), s1): ret false end
+    if not _zb_init(b, _zs_at(q, 6 + s1), s2): ret false end
+    if not _zb_init(c, _zs_at(q, 6 + s1 + s2), s3): ret false end
+    if not _zb_init(e, _zs_at(q, 6 + s1 + s2 + s3), s4): ret false end
+    huf := d.huf
+    drop := (64 - d.hbits) as u64
+    da := d.lit
+    db := _zs_at(da, seg)
+    dc := _zs_at(db, seg)
+    de := _zs_at(dc, seg)
+    mut i := 0
+    until _zs_wide() and i + 5 <= last and a.pos > 56 and b.pos > 56 and c.pos > 56 and e.pos > 56:
+        _zs_huf_five(huf, drop, a, da, i)
+        _zs_huf_five(huf, drop, b, db, i)
+        _zs_huf_five(huf, drop, c, dc, i)
+        _zs_huf_five(huf, drop, e, de, i)
+        i += 5
+    end
+    if not _zs_huf_rest(d, a, da, i, seg) or not _zs_huf_rest(d, b, db, i, seg): ret false end
+    ret _zs_huf_rest(d, c, dc, i, seg) and _zs_huf_rest(d, e, de, i, last)
 end
 
 func _zs_lits(d &: _Zd, p: u8*, n: int): int:
@@ -574,6 +669,7 @@ func _zs_lits(d &: _Zd, p: u8*, n: int): int:
             ret -1
         end
         d.litp = _zs_at(p, hdr)
+        d.lroom = n - hdr
         ret hdr + rsz
     end
     if typ == 1:
@@ -582,6 +678,7 @@ func _zs_lits(d &: _Zd, p: u8*, n: int): int:
         end
         mem.Set(d.lit as void*, p[hdr] as int, rsz as u64)
         d.litp = d.lit
+        d.lroom = _ZS_MAXBLOCK + 64
         ret hdr + 1
     end
     if hdr + csz > n:
@@ -605,6 +702,7 @@ func _zs_lits(d &: _Zd, p: u8*, n: int): int:
         ret -1
     end
     d.litp = d.lit
+    d.lroom = _ZS_MAXBLOCK + 64
     if streams == 1:
         if not _zs_huf_stream(d, q, qn, d.lit, rsz):
             ret -1
@@ -625,22 +723,7 @@ func _zs_lits(d &: _Zd, p: u8*, n: int): int:
         if last < 0:
             ret -1
         end
-        mut o := 6
-        if not _zs_huf_stream(d, _zs_at(q, o), s1, d.lit, seg):
-            ret -1
-        end
-        o += s1
-        if not _zs_huf_stream(d, _zs_at(q, o), s2, _zs_at(d.lit, seg), seg):
-            ret -1
-        end
-        o += s2
-        if not _zs_huf_stream(d, _zs_at(q, o), s3, _zs_at(d.lit, 2 * seg), seg):
-            ret -1
-        end
-        o += s3
-        if not _zs_huf_stream(d, _zs_at(q, o), s4, _zs_at(d.lit, 3 * seg), last):
-            ret -1
-        end
+        if not _zs_huf_four(d, q, s1, s2, s3, s4, seg, last): ret -1 end
     end
     ret hdr + csz
 end
@@ -695,10 +778,13 @@ func _zs_seq_table(d &: _Zd, mode: int, which: int, q: u8*, qn: int, pos &: int)
     end
     if which == 0:
         d.llog = log
+        if mode != 3: _zs_widen(tbl, d.llw, log, which) end
     else which == 1:
         d.olog = log
+        if mode != 3: _zs_widen(tbl, d.offw, log, which) end
     else:
         d.mlog = log
+        if mode != 3: _zs_widen(tbl, d.mlw, log, which) end
     end
     ret true
 end
@@ -708,6 +794,140 @@ func _zs_hist_byte(d &: _Zd, bp: u8*, v: int): int:
         ret d.dc[v] as int
     end
     ret bp[d.fstart + v - d.dl] as int
+end
+
+inline func _zs_copy_wide(dst: u8*, src: u8*, n: int):
+    _zs_copy16(dst, src)
+    mut k := 16
+    until k < n:
+        _zs_copy16(_zs_at(dst, k), _zs_at(src, k))
+        k += 16
+    end
+end
+
+noinline func _zs_repeat_offset(d &: _Zd, which: int): int:
+    mut off := d.r1
+    if which == 1: ret off end
+    if which == 2:
+        off = d.r2
+    else:
+        off = which == 3 ? d.r3 : d.r1 - 1
+        if which == 4 and off < 1: ret 0 end
+        d.r3 = d.r2
+    end
+    d.r2 = d.r1
+    d.r1 = off
+    ret off
+end
+
+func _zs_sequences(
+    d &: _Zd, out &: ByteBuf, r &: _ZBr, nseq: int, lit_out &: int, made_out &: int
+): int:
+    mut sll := _zb_read(r, d.llog)
+    mut sof := _zb_read(r, d.olog)
+    mut sml := _zb_read(r, d.mlog)
+    if r.pos < 0: ret ZstdErrCorrupt end
+    llt := d.llw
+    oft := d.offw
+    mlt := d.mlw
+    litp := d.litp
+    nlit := d.nlit
+    cap := d.cap
+    fstart := d.fstart
+    mut bp := out.data as u8*
+    mut room := out.cap - 32
+    mut at := out.len
+    mut litpos := 0
+    mut produced := 0
+    mut left := nseq
+    until left > 0:
+        left--
+        ell := llt[sll]
+        eof := oft[sof]
+        eml := mlt[sml]
+        ofc := ((eof >> 32) & 255) as int
+        if ofc > 30: ret ZstdErrCorrupt end
+        mut ofv := (eof & 0xffffffff) as i64
+        mut mlv := (eml & 0xffffffff) as int
+        mut llv := (ell & 0xffffffff) as int
+        if _zs_wide() and r.pos > 128:
+            mlb := ((eml >> 32) & 255) as int
+            llb := ((ell >> 32) & 255) as int
+            mut word := _zb_word(r)
+            ofv += _zs_take(word, ofc) as i64
+            mlv += _zs_take(word << (ofc as u64), mlb) as int
+            r.pos -= ofc + mlb
+            word = _zb_word(r)
+            llv += _zs_take(word, llb) as int
+            r.pos -= llb
+            if left > 0:
+                word <<= llb as u64
+                lb := ((ell >> 40) & 255) as int
+                mb := ((eml >> 40) & 255) as int
+                ob := ((eof >> 40) & 255) as int
+                sll = (ell >> 48) as int + _zs_take(word, lb) as int
+                word <<= lb as u64
+                sml = (eml >> 48) as int + _zs_take(word, mb) as int
+                word <<= mb as u64
+                sof = (eof >> 48) as int + _zs_take(word, ob) as int
+                r.pos -= lb + mb + ob
+            end
+        else:
+            ofv += _zb_read(r, ofc) as i64
+            mlv += _zb_read(r, ((eml >> 32) & 255) as int)
+            llv += _zb_read(r, ((ell >> 32) & 255) as int)
+            if left > 0:
+                sll = (ell >> 48) as int + _zb_read(r, ((ell >> 40) & 255) as int)
+                sml = (eml >> 48) as int + _zb_read(r, ((eml >> 40) & 255) as int)
+                sof = (eof >> 48) as int + _zb_read(r, ((eof >> 40) & 255) as int)
+            end
+            if r.pos < 0: ret ZstdErrCorrupt end
+        end
+        mut off := (ofv - 3) as int
+        if ofv > 3:
+            d.r3 = d.r2
+            d.r2 = d.r1
+            d.r1 = off
+        else:
+            off = _zs_repeat_offset(d, ofv as int + (llv == 0 ? 1 : 0))
+            if off < 1: ret ZstdErrCorrupt end
+        end
+        both := llv + mlv
+        produced += both
+        if produced > _ZS_MAXBLOCK or litpos + llv > nlit: ret ZstdErrCorrupt end
+        if at + both > cap: ret ZstdErrTooBig end
+        cur := at - fstart + llv
+        if off > cur + d.dl: ret ZstdErrCorrupt end
+        if _zs_wide() and at + both <= room and off >= 16 and off <= cur and litpos + llv + 16 <= d.lroom:
+            _zs_copy_wide(_zs_at(bp, at), _zs_at(litp, litpos), llv)
+            litpos += llv
+            at += llv
+            _zs_copy_wide(_zs_at(bp, at), _zs_at(bp, at - off), mlv)
+            at += mlv
+        else:
+            out.len = at
+            _buf_grow(out, both)
+            bp = out.data as u8*
+            room = out.cap - 32
+            if llv > 0: mem.Copy(_zs_at(bp, at) as void*, _zs_at(litp, litpos) as void*, llv as u64) end
+            litpos += llv
+            at += llv
+            if off <= cur and off >= mlv:
+                mem.Copy(_zs_at(bp, at) as void*, _zs_at(bp, at - off) as void*, mlv as u64)
+            else off <= cur:
+                repeat mlv in k: bp[at + k] = bp[at - off + k] end
+            else:
+                from := cur + d.dl - off
+                repeat mlv in k: bp[at + k] = _zs_hist_byte(d, bp, from + k) as u8 end
+            end
+            at += mlv
+        end
+        out.len = at
+    end
+    if r.pos != 0: ret ZstdErrCorrupt end
+    lit_out = litpos
+    made_out = produced
+    ret ZstdOk
 end
 
 func _zs_block(d &: _Zd, out &: ByteBuf, p: u8*, n: int): int:
@@ -772,111 +992,10 @@ func _zs_block(d &: _Zd, out &: ByteBuf, p: u8*, n: int): int:
     if not _zb_init(r, _zs_at(q, pos), qn - pos):
         ret ZstdErrCorrupt
     end
-    mut sll := _zb_read(r, d.llog)
-    mut sof := _zb_read(r, d.olog)
-    mut sml := _zb_read(r, d.mlog)
-    if r.pos < 0:
-        ret ZstdErrCorrupt
-    end
     mut litpos := 0
     mut produced := 0
-    mut si := 0
-    until si < nseq:
-        ell := d.ll[sll] as int
-        eof := d.off[sof] as int
-        eml := d.ml[sml] as int
-        llc := ell & 255
-        ofc := eof & 255
-        mlc := eml & 255
-        if ofc > 30:
-            ret ZstdErrCorrupt
-        end
-        ofv := ((1 as i64) << ofc) + (_zb_read(r, ofc) as i64)
-        mlv := _ZS_ML_BASE[mlc] + _zb_read(r, _ZS_ML_BITS[mlc])
-        llv := _ZS_LL_BASE[llc] + _zb_read(r, _ZS_LL_BITS[llc])
-        if si + 1 < nseq:
-            sll = (ell >> 16) + _zb_read(r, (ell >> 8) & 255)
-            sml = (eml >> 16) + _zb_read(r, (eml >> 8) & 255)
-            sof = (eof >> 16) + _zb_read(r, (eof >> 8) & 255)
-        end
-        if r.pos < 0:
-            ret ZstdErrCorrupt
-        end
-        mut off := 0
-        if ofv > 3:
-            off = (ofv - 3) as int
-            d.r3 = d.r2
-            d.r2 = d.r1
-            d.r1 = off
-        else:
-            mut idx := ofv as int
-            if llv == 0:
-                idx++
-            end
-            if idx == 1:
-                off = d.r1
-            else idx == 2:
-                off = d.r2
-                d.r2 = d.r1
-                d.r1 = off
-            else idx == 3:
-                off = d.r3
-                d.r3 = d.r2
-                d.r2 = d.r1
-                d.r1 = off
-            else:
-                off = d.r1 - 1
-                if off < 1:
-                    ret ZstdErrCorrupt
-                end
-                d.r3 = d.r2
-                d.r2 = d.r1
-                d.r1 = off
-            end
-        end
-        produced += llv + mlv
-        if produced > _ZS_MAXBLOCK or litpos + llv > d.nlit:
-            ret ZstdErrCorrupt
-        end
-        if out.len + llv + mlv > d.cap:
-            ret ZstdErrTooBig
-        end
-        if off > out.len - d.fstart + llv + d.dl:
-            ret ZstdErrCorrupt
-        end
-        _buf_grow(out, llv + mlv)
-        bp := out.data as u8*
-        if llv > 0:
-            mem.Copy(_zs_at(bp, out.len) as void*, _zs_at(d.litp, litpos) as void*, llv as u64)
-            litpos += llv
-            out.len += llv
-        end
-        cur := out.len - d.fstart
-        if off <= cur and off > out.len:
-            ret ZstdErrCorrupt
-        end
-        if off <= cur:
-            if off >= mlv:
-                mem.Copy(
-                    _zs_at(bp, out.len) as void*, _zs_at(bp, out.len - off) as void*, mlv as u64
-                )
-            else:
-                repeat mlv in k:
-                    bp[out.len + k] = bp[out.len - off + k]
-                end
-            end
-        else:
-            vcur := cur + d.dl
-            repeat mlv in k:
-                bp[out.len + k] = _zs_hist_byte(d, bp, vcur - off + k) as u8
-            end
-        end
-        out.len += mlv
-        si++
-    end
-    if r.pos != 0:
-        ret ZstdErrCorrupt
-    end
+    st := _zs_sequences(d, out, r, nseq, litpos, produced)
+    if st != ZstdOk: ret st end
     rest := d.nlit - litpos
     if rest > 0:
         if out.len + rest > d.cap or produced + rest > _ZS_MAXBLOCK:
@@ -937,6 +1056,7 @@ func _zs_dict_init(d &: _Zd):
         ret
     end
     d.olog = lg
+    _zs_widen(d.off, d.offw, lg, 1)
     pos += u
     u = _zs_read_norm(d, _zs_at(d.dlist, pos), d.dn - pos, 9, 52, lg, ns)
     if u < 0 or not _zs_build_dt(d, d.ml, lg, ns):
@@ -944,6 +1064,7 @@ func _zs_dict_init(d &: _Zd):
         ret
     end
     d.mlog = lg
+    _zs_widen(d.ml, d.mlw, lg, 2)
     pos += u
     u = _zs_read_norm(d, _zs_at(d.dlist, pos), d.dn - pos, 9, 35, lg, ns)
     if u < 0 or not _zs_build_dt(d, d.ll, lg, ns):
@@ -951,6 +1072,7 @@ func _zs_dict_init(d &: _Zd):
         ret
     end
     d.llog = lg
+    _zs_widen(d.ll, d.llw, lg, 0)
     pos += u
     if pos + 12 > d.dn:
         d.did = -1

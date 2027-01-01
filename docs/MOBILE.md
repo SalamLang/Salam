@@ -736,6 +736,9 @@ The usual Android tools see a Salam app like any other native app. The library o
   `device.Contacts` reads names, phone numbers and email addresses, and
   `device.BluetoothStatus`, `device.ScanBluetooth` and `device.BluetoothDevices`
   find Bluetooth Low Energy devices nearby; `device.ble` connects to them.
+  `device.bleserver` turns the phone itself into a device others connect to, so
+  two phones can talk without internet, and `device.rfcomm` opens Classic
+  Bluetooth links on Android.
   The build declares what these need when you call them.
   `device.CanAuthenticate`, `device.Authenticate` and `device.AuthStatus` show
   the fingerprint or face prompt (Android 10 and newer, and iOS); the build

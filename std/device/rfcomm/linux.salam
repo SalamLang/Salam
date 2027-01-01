@@ -1,0 +1,737 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package rfcomm
+
+import str
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import gui.device
+    import mem
+    import os.dbus
+    import os.internal.bluezkit
+    import time
+
+    extern:
+        func poll(fds: void*, nfds: usize, timeout: int): int
+        func recv(fd: int, buf: void*, n: usize, flags: int): int
+        func send(fd: int, buf: void*, n: usize, flags: int): int
+        func close(fd: int): int
+        func shutdown(fd: int, how: int): int
+    end
+
+    const _LX_PROFILES := "org.bluez.ProfileManager1"
+    const _LX_PROFILE := "org.bluez.Profile1"
+    const _LX_SERVER := "/ir/salamlang/rfcomm/server"
+    const _LX_CLIENT := "/ir/salamlang/rfcomm/client"
+    const _LX_OBJECTS := "org.freedesktop.DBus.ObjectManager"
+    const _LX_MS := 10
+    const _LX_CHUNK := 4096
+    const _LX_QUEUE := 262144
+    const _LX_INBOX := 1024
+
+    mut _lx_bus := dbus.Bus {}
+    mut _lx_watch := 0
+    mut _lx_listen := 0
+    mut _lx_ready := false
+    mut _lx_client_uuid := ""
+    mut _lx_client_secure := false
+    mut _lx_checked := 0 as i64
+    mut _lx_has := false
+    mut _lx_scan_until := 0 as i64
+    mut _lx_scan_path := ""
+    mut _lx_links := Vector {} as Vector<_LxLink>
+    mut _lx_inbox := Vector {} as Vector<str>
+    mut _lx_near := Vector {} as Vector<_LxNear>
+
+    struct _LxNear:
+        pub id: str = ""
+        pub name: str = ""
+        pub paired: bool = false
+    end
+
+    struct _LxLink:
+        pub id: str = ""
+        pub path: str = ""
+        pub fd: int = -1
+        pub state: int = 0
+        pub turn: int = 0
+        pub out: Vector<u8> = Vector {}
+    end
+
+    func _lx_event(kind: str, id: str, data: str):
+        mut b := str.NewBuilder()
+        str.BufAppend(b, kind)
+        str.BufAppend(b, "\x1f")
+        str.BufAppend(b, id)
+        str.BufAppend(b, "\x1f")
+        str.BufAppend(b, data)
+        _lx_inbox.Push(str.BufStr(b))
+        str.BufFree(b)
+    end
+
+    func _lx_at(id: str): int:
+        each i, link in _lx_links:
+            if str.EqualFold(link.id, id):
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _lx_state(i: int, state: int):
+        mut link := _lx_links.Get(i)
+        if link.state == state:
+            ret
+        end
+        if state != 2 and link.fd >= 0:
+            _s := shutdown(link.fd, 2)
+            _c := close(link.fd)
+            link.fd = -1
+            link.out.Clear()
+        end
+        link.state = state
+        _lx_links.Set(i, link)
+        names := ["0", "1", "2", "3"]
+        _lx_event("s", link.id, names[state])
+    end
+
+    func _lx_link(path: str): int:
+        id := bluezkit.AddressOf(path)
+        mut i := _lx_at(id)
+        if i < 0 and id.Len() > 0:
+            _lx_links.Push(_LxLink { id = id, path = str.Clone(path) })
+            i = _lx_links.Len() - 1
+        else:
+            mem.Free(id as void*)
+        end
+        ret i
+    end
+
+    func _lx_arrived(m: dbus.Message, called: bool): dbus.Reply:
+        mut call := m
+        if m.body.Len() < 2 or m.body.Get(1).sig != "h":
+            ret dbus.Fail("org.bluez.Error.Rejected", "no socket")
+        end
+        i := _lx_link(m.body.Get(0).s)
+        fd := call.TakeFd(m.body.Get(1).n as int)
+        if i < 0 or fd < 0:
+            if fd >= 0:
+                _c := close(fd)
+            end
+            ret dbus.Fail("org.bluez.Error.Rejected", "no socket")
+        end
+        mut link := _lx_links.Get(i)
+        if link.fd >= 0 or (called and link.state != 1):
+            _c := close(fd)
+            ret dbus.Fail(
+                "org.bluez.Error.Rejected", link.fd >= 0 ? "already connected" : "not wanted"
+            )
+        end
+        link.fd = fd
+        link.state = 1
+        _lx_links.Set(i, link)
+        _lx_state(i, 2)
+        ret bluezkit.Done()
+    end
+
+    func _lx_leave(m: dbus.Message): dbus.Reply:
+        each i, link in _lx_links:
+            if m.body.Len() > 0 and link.path == m.body.Get(0).s:
+                _lx_state(i, 0)
+            end
+        end
+        ret bluezkit.Done()
+    end
+
+    func _lx_released(m: dbus.Message): dbus.Reply:
+        if m.path == _LX_SERVER:
+            _lx_listen = _lx_listen == 1 ? 2 : _lx_listen
+        else:
+            _lx_ready = false
+        end
+        ret bluezkit.Done()
+    end
+
+    func _lx_owner(m: dbus.Message):
+        if m.body.Len() < 3 or m.body.Get(0).s != bluezkit.service or m.body.Get(2).s != "":
+            ret
+        end
+        _lx_ready = false
+        _lx_listen = _lx_listen == 1 ? 2 : _lx_listen
+        _lx_scan_until = 0 as i64
+        each i, link in _lx_links:
+            if link.state == 1:
+                _lx_state(i, 3)
+            end
+        end
+    end
+
+    func _lx_free_near(near: _LxNear):
+        mem.Free(near.id as void*)
+        mem.Free(near.name as void*)
+    end
+
+    func _lx_close_by(path: str, props: dbus.Value):
+        if _lx_scan_until == 0 or not props.Has("RSSI"):
+            ret
+        end
+        id := bluezkit.AddressOf(path)
+        if id.Len() == 0:
+            mem.Free(id as void*)
+            ret
+        end
+        near := _LxNear {
+            id = id,
+            name = bluezkit.Text(props, "Alias"),
+            paired = bluezkit.Flag(props, "Paired")
+        }
+        each i, known in _lx_near:
+            if known.id == near.id:
+                if near.name.Len() > 0:
+                    _lx_near.Set(i, near)
+                    _lx_free_near(known)
+                else:
+                    _lx_free_near(near)
+                end
+                ret
+            end
+        end
+        _lx_near.Push(near)
+    end
+
+    func _lx_heard(m: dbus.Message):
+        if m.body.Len() >= 2 and m.body.Get(0).s == bluezkit.device_iface:
+            _lx_close_by(m.path, m.body.Get(1))
+        end
+    end
+
+    func _lx_added(m: dbus.Message):
+        if m.body.Len() < 2:
+            ret
+        end
+        each face in m.body.Get(1).items:
+            if face.items.Get(0).s == bluezkit.device_iface:
+                _lx_close_by(m.body.Get(0).s, face.items.Get(1))
+            end
+        end
+    end
+
+    func _lx_ready_fd(fd: int, want: int): bool:
+        pfd := mem.MustAllocateZeroed(8 as u64) as i32*
+        defer mem.Free(pfd as void*)
+        pfd[0] = fd
+        (pfd as i16*)[2] = want as i16
+        ret poll(pfd as void*, 1 as usize, 0) > 0
+    end
+
+    func _lx_receive(i: int):
+        link := _lx_links.Get(i)
+        mut turns := 0
+        until turns < 16 and _lx_inbox.Len() < _LX_INBOX and _lx_ready_fd(link.fd, 1):
+            turns++
+            buf := mem.MustAllocateZeroed(_LX_CHUNK as u64) as u8*
+            defer mem.Free(buf as void*)
+            n := recv(link.fd, buf as void*, _LX_CHUNK as usize, 64)
+            if n <= 0:
+                _lx_state(i, 0)
+                ret
+            end
+            mut data := Vector {} as Vector<u8>
+            repeat n in k:
+                data.Push(buf[k])
+            end
+            text := _hex(data)
+            _lx_event("m", link.id, text)
+            mem.Free(text as void*)
+            data.Free()
+        end
+    end
+
+    func _lx_flush(i: int):
+        mut link := _lx_links.Get(i)
+        until link.fd >= 0 and link.out.Len() > 0 and _lx_ready_fd(link.fd, 4):
+            size := link.out.Len() > _LX_CHUNK ? _LX_CHUNK : link.out.Len()
+            buf := mem.MustAllocateZeroed(size as u64) as u8*
+            defer mem.Free(buf as void*)
+            repeat size in k:
+                buf[k] = link.out.Get(k)
+            end
+            n := send(link.fd, buf as void*, size as usize, 16448)
+            if n <= 0:
+                _lx_state(i, 0)
+                ret
+            end
+            mut rest := Vector {} as Vector<u8>
+            repeat link.out.Len() - n in k:
+                rest.Push(link.out.Get(n + k))
+            end
+            link.out.Free()
+            link.out = rest
+            _lx_links.Set(i, link)
+        end
+    end
+
+    func _lx_lost():
+        _lx_bus.Close()
+        _lx_ready = false
+        _lx_listen = _lx_listen == 1 ? 2 : 0
+        _lx_scan_until = 0 as i64
+        each i, link in _lx_links:
+            if link.state == 1:
+                _lx_state(i, 3)
+            end
+        end
+    end
+
+    func _lx_turn(): bool:
+        listening := _lx_listen
+        if _lx_bus.IsOpen():
+            try:
+                _n := try _lx_bus.Dispatch(0)
+            catch e:
+                e.Release()
+                _lx_lost()
+            end
+        end
+        repeat _lx_links.Len() in i:
+            if _lx_links.Get(i).fd >= 0:
+                _lx_flush(i)
+            end
+            if _lx_links.Get(i).fd >= 0:
+                _lx_receive(i)
+            end
+        end
+        mut ended := false
+        if _lx_scan_until > 0 and time.MonoMillis() >= _lx_scan_until:
+            _os_stop_discover()
+            ended = true
+        end
+        ret _lx_inbox.Len() > 0 or ended or listening != _lx_listen
+    end
+
+    func _lx_open(): bool:
+        if _lx_bus.IsOpen():
+            ret true
+        end
+        try:
+            _lx_bus = try dbus.SystemBusFds()
+            _lx_bus.timeout_ms = 2000
+            try _lx_bus.Export(_LX_SERVER, _LX_PROFILE, "NewConnection", (m: dbus.Message): ret _lx_arrived(m, false) end)
+            try _lx_bus.Export(_LX_CLIENT, _LX_PROFILE, "NewConnection", (m: dbus.Message): ret _lx_arrived(m, true) end)
+            each path in [_LX_SERVER, _LX_CLIENT]:
+                try _lx_bus.Export(path, _LX_PROFILE, "RequestDisconnection", (m: dbus.Message): ret _lx_leave(m) end)
+                try _lx_bus.Export(path, _LX_PROFILE, "Release", (m: dbus.Message): ret _lx_released(m) end)
+            end
+            _lx_bus.OnSignal("org.freedesktop.DBus", "NameOwnerChanged", (m: dbus.Message): _lx_owner(m) end)
+            _lx_bus.OnSignal(dbus.properties_interface, "PropertiesChanged", (m: dbus.Message): _lx_heard(m) end)
+            _lx_bus.OnSignal(_LX_OBJECTS, "InterfacesAdded", (m: dbus.Message): _lx_added(m) end)
+            try _lx_bus.AddMatch(
+                "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'"
+            )
+            try _lx_bus.AddMatch(
+                "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',arg0='org.bluez.Device1'"
+            )
+            try _lx_bus.AddMatch(
+                "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'"
+            )
+        catch e:
+            e.Release()
+            _lx_bus.Close()
+            ret false
+        end
+        if _lx_watch == 0:
+            _lx_watch = device.Watch(_LX_MS, (): ret _lx_turn() end)
+        end
+        ret true
+    end
+
+    func _lx_call(path: str, iface: str, member: str, args: Vector<dbus.Value>): bool:
+        defer dbus.FreeValues(args)
+        try:
+            out := try _lx_bus.Call(bluezkit.service, path, iface, member, args)
+            dbus.FreeValues(out)
+            ret true
+        catch e:
+            e.Release()
+        end
+        ret false
+    end
+
+    func _lx_register(path: str, role: str, name: str, service: str, secure: bool): bool:
+        mut d := dbus.Dict("s", "v")
+        if name.Len() > 0:
+            bluezkit.Put(d, "Name", dbus.String(name))
+        end
+        bluezkit.Put(d, "Role", dbus.String(role))
+        bluezkit.Put(d, "RequireAuthentication", dbus.Bool(secure))
+        bluezkit.Put(d, "RequireAuthorization", dbus.Bool(false))
+        mut args := bluezkit.None()
+        args.Push(dbus.ObjectPath(path))
+        args.Push(dbus.String(service))
+        args.Push(d)
+        ret _lx_call("/org/bluez", _LX_PROFILES, "RegisterProfile", args)
+    end
+
+    func _lx_unregister(path: str):
+        mut args := bluezkit.None()
+        args.Push(dbus.ObjectPath(path))
+        _ok := _lx_call("/org/bluez", _LX_PROFILES, "UnregisterProfile", args)
+    end
+
+    func _lx_adapter(): str:
+        mut all := bluezkit.Objects(_lx_bus)
+        path := bluezkit.Adapter(all, "")
+        dbus.FreeValue(all)
+        ret path
+    end
+
+    func _lx_devices(): str:
+        if not _lx_open():
+            ret ""
+        end
+        mut all := bluezkit.Objects(_lx_bus)
+        mut b := str.NewBuilder()
+        each entry in all.items:
+            mut d := dbus.Value {}
+            if bluezkit.Face(entry, bluezkit.device_iface, d) and bluezkit.Flag(d, "Paired"):
+                name := bluezkit.Text(d, "Alias")
+                id := bluezkit.Text(d, "Address")
+                _lx_record(b, id, name, true)
+                mem.Free(name as void*)
+                mem.Free(id as void*)
+            end
+        end
+        dbus.FreeValue(all)
+        out := str.BufStr(b)
+        str.BufFree(b)
+        ret out
+    end
+
+    func _os_supported(): bool:
+        now := time.MonoMillis()
+        if _lx_checked > 0 and now - _lx_checked < 3000:
+            ret _lx_has
+        end
+        _lx_checked = now
+        _lx_has = false
+        if _lx_open():
+            path := _lx_adapter()
+            _lx_has = path.Len() > 0
+            mem.Free(path as void*)
+        end
+        ret _lx_has
+    end
+
+    func _os_paired(): str:
+        ret _lx_devices()
+    end
+
+    func _lx_record(b &: str.StringBuilder, id: str, name: str, paired: bool):
+        if str.BufLen(b) > 0:
+            str.BufAppend(b, "\x1e")
+        end
+        str.BufAppend(b, id)
+        str.BufAppend(b, "\x1f")
+        repeat name.Len() in i:
+            c := name[i] as int
+            str.BufAppendChar(b, c == 30 or c == 31 ? 32 : c)
+        end
+        str.BufAppend(b, paired ? "\x1f1" : "\x1f0")
+    end
+
+    func _lx_describe(b &: str.StringBuilder, all: dbus.Value, id: str, name: str, paired: bool):
+        each entry in all.items:
+            mut d := dbus.Value {}
+            if bluezkit.Face(entry, bluezkit.device_iface, d):
+                address := bluezkit.Text(d, "Address")
+                same := str.EqualFold(address, id)
+                mem.Free(address as void*)
+                if same:
+                    alias := bluezkit.Text(d, "Alias")
+                    _lx_record(b, id, alias, bluezkit.Flag(d, "Paired"))
+                    mem.Free(alias as void*)
+                    ret
+                end
+            end
+        end
+        _lx_record(b, id, name, paired)
+    end
+
+    func _os_found(): str:
+        if not _lx_open():
+            ret ""
+        end
+        mut all := bluezkit.Objects(_lx_bus)
+        mut b := str.NewBuilder()
+        each near in _lx_near:
+            _lx_describe(b, all, near.id, near.name, near.paired)
+        end
+        dbus.FreeValue(all)
+        out := str.BufStr(b)
+        str.BufFree(b)
+        ret out
+    end
+
+    func _os_discover(seconds: int): bool:
+        if not _lx_open():
+            ret false
+        end
+        _os_stop_discover()
+        path := _lx_adapter()
+        if path.Len() == 0:
+            mem.Free(path as void*)
+            ret false
+        end
+        each near in _lx_near:
+            _lx_free_near(near)
+        end
+        _lx_near.Clear()
+        mut filter := dbus.Dict("s", "v")
+        bluezkit.Put(filter, "Transport", dbus.String("bredr"))
+        mut args := bluezkit.None()
+        args.Push(filter)
+        _ok := _lx_call(path, bluezkit.adapter_iface, "SetDiscoveryFilter", args)
+        _lx_scan_until = time.MonoMillis() + ((seconds * 1000) as i64)
+        if not _lx_call(path, bluezkit.adapter_iface, "StartDiscovery", bluezkit.None()):
+            _lx_scan_until = 0 as i64
+            mem.Free(path as void*)
+            ret false
+        end
+        _lx_scan_path = path
+        ret true
+    end
+
+    func _os_stop_discover():
+        if _lx_scan_until > 0:
+            _lx_scan_until = 0 as i64
+            _ok := _lx_call(_lx_scan_path, bluezkit.adapter_iface, "StopDiscovery", bluezkit.None())
+            mem.Free(_lx_scan_path as void*)
+            _lx_scan_path = ""
+        end
+    end
+
+    func _os_discovering(): bool:
+        ret _lx_scan_until > 0
+    end
+
+    func _os_discoverable(seconds: int): bool:
+        if not _lx_open():
+            ret false
+        end
+        path := _lx_adapter()
+        defer mem.Free(path as void*)
+        if path.Len() == 0:
+            ret false
+        end
+        try:
+            try _lx_bus.SetProperty(
+                bluezkit.service,
+                path,
+                bluezkit.adapter_iface,
+                "DiscoverableTimeout",
+                dbus.Uint32(seconds as u32)
+            )
+            try _lx_bus.SetProperty(
+                bluezkit.service, path, bluezkit.adapter_iface, "Discoverable", dbus.Bool(true)
+            )
+            ret true
+        catch e:
+            e.Release()
+        end
+        ret false
+    end
+
+    func _os_is_discoverable(): bool:
+        if not _lx_open():
+            ret false
+        end
+        path := _lx_adapter()
+        defer mem.Free(path as void*)
+        if path.Len() == 0:
+            ret false
+        end
+        try:
+            ret try (try _lx_bus.GetProperty(
+                bluezkit.service, path, bluezkit.adapter_iface, "Discoverable"
+            )).Bool()
+        catch e:
+            e.Release()
+        end
+        ret false
+    end
+
+    func _os_listen(name: str, service: str, secure: bool): bool:
+        if not _lx_open():
+            _lx_listen = 2
+            ret false
+        end
+        _os_stop_listen()
+        ok := _lx_register(_LX_SERVER, "server", name, service, secure)
+        _lx_listen = ok ? 1 : 2
+        ret ok
+    end
+
+    func _os_stop_listen():
+        if _lx_listen == 1:
+            _lx_unregister(_LX_SERVER)
+        end
+        _lx_listen = 0
+    end
+
+    func _os_listening(): int:
+        ret _lx_listen
+    end
+
+    func _lx_joined(id: str, turn: int, ok: bool):
+        i := _lx_at(id)
+        if not ok and i >= 0 and _lx_links.Get(i).state == 1 and _lx_links.Get(i).turn == turn:
+            _lx_state(i, 3)
+        end
+    end
+
+    func _lx_join(i: int, service: str) throw:
+        mut link := _lx_links.Get(i)
+        link.turn++
+        _lx_links.Set(i, link)
+        path := link.path
+        key := link.id
+        turn := link.turn
+        mut args := bluezkit.None()
+        args.Push(dbus.String(service))
+        defer dbus.FreeValues(args)
+        _n := try _lx_bus.CallLater(
+            bluezkit.service,
+            path,
+            bluezkit.device_iface,
+            "ConnectProfile",
+            args,
+            30000,
+            (a: dbus.Answer): _lx_joined(key, turn, a.ok) end
+        )
+    end
+
+    func _lx_address(id: str): bool:
+        if id.Len() != 17:
+            ret false
+        end
+        repeat 17 in i:
+            c := id[i]
+            hex := (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')
+            if (i % 3 == 2) ? c != ':' : not hex:
+                ret false
+            end
+        end
+        ret true
+    end
+
+    func _os_connect(id: str, service: str, secure: bool): bool:
+        if not _lx_address(id) or not _lx_open():
+            ret false
+        end
+        if _os_state(id) == 1 or _os_state(id) == 2:
+            ret true
+        end
+        if _lx_ready and (_lx_client_uuid != service or _lx_client_secure != secure):
+            _lx_unregister(_LX_CLIENT)
+            mem.Free(_lx_client_uuid as void*)
+            _lx_client_uuid = ""
+            _lx_ready = false
+        end
+        if not _lx_ready:
+            _lx_ready = _lx_register(_LX_CLIENT, "client", "", service, secure)
+            _lx_client_uuid = str.Clone(service)
+            _lx_client_secure = secure
+        end
+        adapter := _lx_adapter()
+        defer mem.Free(adapter as void*)
+        if not _lx_ready or adapter.Len() == 0:
+            ret false
+        end
+        path := bluezkit.DevicePath(adapter, id)
+        defer mem.Free(path as void*)
+        i := _lx_link(path)
+        if i < 0:
+            ret false
+        end
+        _lx_state(i, 1)
+        try:
+            try _lx_join(i, service)
+        catch e:
+            e.Release()
+            _lx_state(i, 3)
+            ret false
+        end
+        ret true
+    end
+
+    func _os_state(id: str): int:
+        i := _lx_at(id)
+        ret i < 0 ? 0 : _lx_links.Get(i).state
+    end
+
+    func _os_peers(): str:
+        if not _lx_open():
+            ret ""
+        end
+        mut all := bluezkit.Objects(_lx_bus)
+        mut b := str.NewBuilder()
+        each link in _lx_links:
+            if link.state == 2:
+                _lx_describe(b, all, link.id, "", false)
+            end
+        end
+        dbus.FreeValue(all)
+        out := str.BufStr(b)
+        str.BufFree(b)
+        ret out
+    end
+
+    func _os_send(id: str, data: str): bool:
+        i := _lx_at(id)
+        if i < 0 or _lx_links.Get(i).state != 2:
+            ret false
+        end
+        mut link := _lx_links.Get(i)
+        if link.out.Len() + data.Len() / 2 > _LX_QUEUE:
+            ret false
+        end
+        bytes := _unhex(data)
+        each x in bytes:
+            link.out.Push(x)
+        end
+        bytes.Free()
+        _lx_links.Set(i, link)
+        _lx_flush(i)
+        ret _lx_links.Get(i).state == 2
+    end
+
+    func _os_close(id: str): bool:
+        i := _lx_at(id)
+        if i < 0 or _lx_links.Get(i).state == 0 or _lx_links.Get(i).state == 3:
+            ret false
+        end
+        _lx_state(i, 0)
+        ret true
+    end
+
+    func _os_take(): str:
+        if _lx_inbox.Len() == 0:
+            ret ""
+        end
+        all := str.Join(_lx_inbox, "\x1e")
+        _lx_inbox.FreeAll()
+        _lx_inbox = Vector {} as Vector<str>
+        ret all
+    end
+end

@@ -45,6 +45,20 @@ for way in ${SALAM_TEST_WAYS:-default c vm js}; do
     fi
 done
 
+# Outside the repository js needs an npm package next to it.
+if [ "$lang" = fa ]; then
+    printf '%s\n' 'واردسازی جاوااسکریپت' '' 'تابع ریشه:' '    سرچاپ جاوااسکریپت.از(1)' 'پایان' >alone.salam
+else
+    printf '%s\n' 'import js' '' 'func main:' '    println js.Of(1)' 'end' >alone.salam
+fi
+printf '%s\n' 'extern:' '    func salam_js_now(): f64' 'end' '' 'func main:' '    println salam_js_now()' 'end' >raw.salam
+for f in alone raw; do
+    "$salam" check "$f.salam" --no-color --lang=en >"$f.txt" 2>&1 && echo "$f.salam was accepted"
+    if [ "$(grep -c '^error\|^خطا' "$f.txt")" != 1 ] || ! grep -q 'npm:name' "$f.txt"; then
+        cat "$f.txt"
+    fi
+done
+
 if command -v esbuild >/dev/null 2>&1 || command -v bun >/dev/null 2>&1; then
     printf '%s\n' 'import js' 'import "npm:demo"' '' 'func add():' '    println demo.add(2, 3).Int()' '    println demo.tag' 'end' '' \
         'page:' '    button:' '        content = "go"' '        click = add()' '    end' 'end' >page.salam

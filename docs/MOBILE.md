@@ -667,7 +667,8 @@ for every version you publish: another build has other addresses.
   feedback (the build adds the `VIBRATE` permission only when you call
   `Vibrate`). `device.CheckPermission` and `device.RequestPermission` handle
   runtime permissions; declare them with `--permission camera` (also
-  `microphone`, `location`, `notifications`, `contacts`, `bluetooth`) when you build, and call
+  `microphone`, `location`, `notifications`, `contacts`, `bluetooth`, or any Android
+  name such as `android.permission.NFC`) when you build, and call
   `device.OnChange` to react when the dialog closes. `device.ShowNotification`,
   `device.ScheduleNotification` and `device.CancelNotification` post local
   notifications (the build declares `POST_NOTIFICATIONS` when you use them).

@@ -143,14 +143,14 @@ func _pstyle_of(owner: int): typeset.ParagraphStyle:
     ret ps
 end
 
-func _no_letters(t: str): bool:
-    if typeset.BaseDirection(t) == typeset.TextDirRTL:
-        ret false
+func _has_ink(t: str): bool:
+    p := (t as void*) as u8*
+    repeat t.Len() in i:
+        if not _is_ws(_hb(p, i)):
+            ret true
+        end
     end
-    probe := t + "א"
-    none := typeset.BaseDirection(probe) == typeset.TextDirRTL
-    _sfree(probe)
-    ret none
+    ret false
 end
 
 func _run_pstyle(r &: _Run, owner: int): typeset.ParagraphStyle:
@@ -159,7 +159,7 @@ func _run_pstyle(r &: _Run, owner: int): typeset.ParagraphStyle:
         ret ps
     end
     each i, sp in r.spans:
-        if r.span_box[i] < 0 and sp.object < 0 and not _no_letters(sp.text):
+        if r.span_box[i] < 0 and sp.object < 0 and _has_ink(sp.text):
             ps.direction = typeset.TextDirAuto
             break
         end
@@ -191,6 +191,23 @@ func _grow_ids(id: int):
     end
 end
 
+func _types_freely(node: int): bool:
+    if _e.us[node].dir_set or not _is_text_input(node) or _control_shows_placeholder(node):
+        ret false
+    end
+    ret _control_value(node).Len() > 0 or _e.ctl[node].preedit.Len() > 0
+end
+
+func _types_rtl(node: int): bool:
+    if not _types_freely(node):
+        ret _is_rtl(_e.cs[node])
+    end
+    t := _control_text(node)
+    d := typeset.BaseDirection(t)
+    _sfree(t)
+    ret d == typeset.TextDirRTL
+end
+
 func _control_pstyle(node: int): typeset.ParagraphStyle:
     mut ps := _pstyle_of(node)
     if _e.dom.nodes[node].k == _K_TEXTAREA:
@@ -199,6 +216,9 @@ func _control_pstyle(node: int): typeset.ParagraphStyle:
         ps.white_space = typeset.WhiteSpace.Pre
         ps.max_lines = 0
         ps.ellipsis = false
+    end
+    if _types_freely(node):
+        ps.direction = typeset.TextDirAuto
     end
     if _is_button_input(node):
         ps.align = typeset.TextAlign.Center
@@ -589,6 +609,9 @@ func _measure_control(node: int, cw: f64, ch: f64): flow.Size:
             last_baseline = b
         }
     end
+    if _input_type(node) == "range":
+        ret flow.Size { w = 129.0, h = 16.0 }
+    end
     ret flow.Size { w = 0.0, h = 0.0 }
 end
 
@@ -651,6 +674,65 @@ func _bar_room_need(w &: f64, h &: f64):
     h = _bar_axis(0, false, mx, my) ? th : 0.0
 end
 
+func _inner_bars(grow: bool): bool:
+    mut changed := false
+    repeat _e.dom.nodes.Len() in n:
+        if n == 0 or n >= _e.ctl.Len() or n >= _e.fid.Len() or _e.fid[n] < 0:
+            continue
+        end
+        s := _e.cs.Ref(n)
+        c := _e.ctl.Ref(n)
+        if not _scrolls(s.overflow_x) and not _scrolls(s.overflow_y) and c.bar_w + c.bar_h == 0.0:
+            continue
+        end
+        id := _e.fid[n]
+        mut w := 0.0
+        mut h := 0.0
+        if not _sb_over and not _is_leaf_kind(n) and _e.tree.Visible(id):
+            th := _sb_thickness(_e.cs[n])
+            g := _geo(s, _e.us[n].font, _e.tree.W(id), _e.tree.H(id))
+            w = _bar_axis(
+                n, true, 0.0, _e.tree.ContentH(id) - (_e.tree.H(id) - g.t - g.b)
+            ) ? th : 0.0
+            h = _bar_axis(
+                n, false, _e.tree.ContentW(id) - (_e.tree.W(id) - g.l - g.r), 0.0
+            ) ? th : 0.0
+        end
+        if grow:
+            w = math.Max(w, c.bar_w)
+            h = math.Max(h, c.bar_h)
+        else:
+            w = math.Min(w, c.bar_w)
+            h = math.Min(h, c.bar_h)
+        end
+        if w != c.bar_w or h != c.bar_h:
+            c.bar_w = w
+            c.bar_h = h
+            _e.tree.SetStyle(id, _flow_style(n))
+            changed = true
+        end
+    end
+    ret changed
+end
+
+func _scrolls(word: int): bool:
+    ret word == style.KW_AUTO or word == style.KW_SCROLL
+end
+
+func _layout_bars():
+    if _inner_bars(false):
+        _e.full = true
+        _layout_page()
+    end
+    repeat 3:
+        if not _inner_bars(true):
+            break
+        end
+        _e.full = true
+        _layout_page()
+    end
+end
+
 func _layout_page():
     _e.tree.Layout(_e.width - _e.bar_w, _e.height - _e.bar_h)
     if _e.fid.Len() == 0 or _e.fid[0] < 0:
@@ -684,6 +766,7 @@ func _layout():
     end
     _e.tree.ResetCounters()
     _layout_page()
+    _layout_bars()
     _e.last_layout_calls = _e.tree.LayoutCalls()
     _apply_scrolls()
     _place_all()
@@ -820,10 +903,10 @@ func _kids_clip(node: int, clip: _Box): _Box:
         rtl := s.direction == style.KW_RTL
         lx := rtl ? br : bl
         rx := rtl ? bl : br
-        cx0 := s.clip ? x : x + lx
+        cx0 := s.clip ? x : x + lx + (rtl ? _bar_space(node, true) : 0.0)
         mut cy0 := s.clip ? y : y + bt
-        cx1 := s.clip ? x + w : x + w - rx
-        mut cy1 := s.clip ? y + h : y + h - bb
+        cx1 := s.clip ? x + w : x + w - rx - (rtl ? 0.0 : _bar_space(node, true))
+        mut cy1 := s.clip ? y + h : y + h - bb - _bar_space(node, false)
         if node == 0 and _attr(_e.dom, 0, "safe_area") == "fixed":
             cy0 = math.Max(cy0, y + _e.inset_t)
             cy1 = math.Min(cy1, y + h - _e.inset_b)
@@ -1044,15 +1127,16 @@ func _place_control_run(node: int, ri: int):
             r.x = c.x + 16.0
         end
     else _is_text_input(node) and cur_node.k != _K_TEXTAREA and r.lay.width < c.w:
+        ahead := _types_rtl(node)
         free := c.w - r.lay.width
         al := r.pstyle.align
-        if al == typeset.TextAlign.Right or (al == typeset.TextAlign.Start and rtl) or
-            (al == typeset.TextAlign.End and not rtl):
+        if al == typeset.TextAlign.Right or (al == typeset.TextAlign.Start and ahead) or
+            (al == typeset.TextAlign.End and not ahead):
             r.x = c.x + free
         else al == typeset.TextAlign.Center:
             r.x = c.x + free / 2.0
         end
-    else _is_text_input(node) and cur_node.k != _K_TEXTAREA and rtl and
+    else _is_text_input(node) and cur_node.k != _K_TEXTAREA and _types_rtl(node) and
         r.pstyle.align == typeset.TextAlign.Start and not _e.ctl[node].focused:
         mut cc := _e.ctl.Ref(node)
         cc.text_scroll = r.lay.width - c.w + 1.0

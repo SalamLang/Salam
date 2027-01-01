@@ -684,7 +684,8 @@ The usual Android tools see a Salam app like any other native app. The library o
   or empty where a system has no such feature): `device.Share(text, url)`
   opens the share sheet, `device.Haptic(kind)` and `device.Vibrate(ms)` give
   feedback (the build adds the `VIBRATE` permission only when you call
-  `Vibrate`). `device.CheckPermission` and `device.RequestPermission` handle
+  `Vibrate`). The `device.soundfx` package plays the short sounds of a game,
+  up to 32 at once with little delay. `device.CheckPermission` and `device.RequestPermission` handle
   runtime permissions; declare them with `--permission camera` (also
   `microphone`, `location`, `notifications`, `contacts`, `bluetooth`, or any Android
   name such as `android.permission.NFC`) when you build, and call

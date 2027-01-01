@@ -1,0 +1,183 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package docx
+
+import encoding.xml
+import str
+
+const _MC := "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+func _is_w(x &: xml.Document, id: int, local: str, prefix: str): bool:
+    if xml.Kind(x, id) != xml.KindElement: ret false end
+    if xml.LocalName(x, id) != local: ret false end
+    uri := xml.NamespaceURI(x, id)
+    if uri == "": ret xml.Prefix(x, id) == prefix end
+    ret uri == _WNS or uri == _WNS_STRICT
+end
+
+func _element_ids(x &: xml.Document, id: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    repeat xml.ChildCount(x, id) in i:
+        child := xml.ChildAt(x, id, i)
+        if xml.IsElement(x, child): out.Push(child) end
+    end
+    ret out
+end
+
+func _child(x &: xml.Document, id: int, local: str, prefix: str): int:
+    repeat xml.ChildCount(x, id) in i:
+        child := xml.ChildAt(x, id, i)
+        if _is_w(x, child, local, prefix): ret child end
+    end
+    ret -1
+end
+
+func _attr(x &: xml.Document, id: int, local: str): str:
+    if id < 0: ret "" end
+    repeat xml.AttributeCount(x, id) in i:
+        a := xml.AttributeAt(x, id, i)
+        if a.local == local and a.prefix != "xmlns": ret a.value end
+    end
+    ret ""
+end
+
+func _wrapper(x &: xml.Document, id: int, prefix: str): bool:
+    ret _is_w(x, id, "sdt", prefix) or _is_w(x, id, "sdtContent", prefix) or
+        _is_w(x, id, "customXml", prefix) or _is_w(x, id, "ins", prefix) or
+        _is_w(x, id, "moveTo", prefix) or _is_w(x, id, "smartTag", prefix)
+end
+
+func _alternate(x &: xml.Document, id: int): int:
+    if xml.LocalName(x, id) != "AlternateContent" or xml.NamespaceURI(x, id) != _MC: ret -1 end
+    mut ids := _element_ids(x, id)
+    defer ids.Free()
+    if ids.Len() == 0: ret -1 end
+    ret ids.Get(0)
+end
+
+func _flatten(x &: xml.Document, id: int, prefix: str, out &: Vector<int>):
+    mut ids := _element_ids(x, id)
+    defer ids.Free()
+    repeat ids.Len() in i:
+        child := ids.Get(i)
+        branch := _alternate(x, child)
+        if branch >= 0:
+            _flatten(x, branch, prefix, out)
+        else _wrapper(x, child, prefix):
+            _flatten(x, child, prefix, out)
+        else:
+            out.Push(child)
+        end
+    end
+end
+
+func _kids(x &: xml.Document, id: int, prefix: str): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    _flatten(x, id, prefix, out)
+    ret out
+end
+
+func _body_of(x &: xml.Document, prefix: str): int:
+    ret _child(x, xml.Root(x), "body", prefix)
+end
+
+func _w(d &: Document, local: str): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, "w:")
+    str.BufAppend(sb, local)
+    ret _own(d, str.BufStr(sb))
+end
+
+func _body(d &: Document): int:
+    main := d._parts.Ref(d._main)
+    ret _body_of(main.dom, d._prefix)
+end
+
+func _new(d &: Document, part: int, local: str): int:
+    p := d._parts.Ref(part)
+    ret xml.CreateElement(p.dom, _w(d, local))
+end
+
+func _set(d &: Document, part: int, id: int, name: str, value: str):
+    p := d._parts.Ref(part)
+    xml.SetAttribute(p.dom, id, _keep(d, name), _keep(d, value))
+end
+
+func _set_w(d &: Document, part: int, id: int, local: str, value: str):
+    p := d._parts.Ref(part)
+    xml.SetAttribute(p.dom, id, _w(d, local), _keep(d, value))
+end
+
+func _append(d &: Document, part: int, parent: int, local: str): int:
+    child := _new(d, part, local)
+    p := d._parts.Ref(part)
+    xml.Append(p.dom, parent, child)
+    ret child
+end
+
+func _append_val(d &: Document, part: int, parent: int, local: str, value: str): int:
+    child := _append(d, part, parent, local)
+    _set_w(d, part, child, "val", value)
+    ret child
+end
+
+func _append_text(d &: Document, part: int, parent: int, value: str):
+    p := d._parts.Ref(part)
+    node := xml.CreateText(p.dom, _keep(d, value))
+    xml.Append(p.dom, parent, node)
+end
+
+func _set_text(d &: Document, part: int, id: int, value: str):
+    p := d._parts.Ref(part)
+    xml.SetText(p.dom, id, _keep(d, value))
+    xml.SetAttribute(p.dom, id, "xml:space", "preserve")
+end
+
+func _local_in(local: str, names: str[]): bool:
+    repeat len(names) in i:
+        if local == names[i]: ret true end
+    end
+    ret false
+end
+
+func _insert_ordered(d &: Document, part: int, parent: int, child: int, after: str[]):
+    p := d._parts.Ref(part)
+    mut ids := _element_ids(p.dom, parent)
+    defer ids.Free()
+    repeat ids.Len() in i:
+        if _local_in(xml.LocalName(p.dom, ids.Get(i)), after):
+            xml.InsertBefore(p.dom, parent, child, ids.Get(i))
+            ret
+        end
+    end
+    xml.Append(p.dom, parent, child)
+end
+
+func _clone(d &: Document, part: int, source: int): int:
+    p := d._parts.Ref(part)
+    if xml.Kind(p.dom, source) == xml.KindText:
+        ret xml.CreateText(p.dom, _keep(d, xml.Value(p.dom, source)))
+    end
+    copy := xml.CreateElement(p.dom, _keep(d, xml.Name(p.dom, source)))
+    repeat xml.AttributeCount(p.dom, source) in i:
+        a := xml.AttributeAt(p.dom, source, i)
+        xml.SetAttribute(p.dom, copy, _keep(d, a.name), _keep(d, a.value))
+    end
+    repeat xml.ChildCount(p.dom, source) in i:
+        child := _clone(d, part, xml.ChildAt(p.dom, source, i))
+        xml.Append(p.dom, copy, child)
+    end
+    ret copy
+end

@@ -11,9 +11,30 @@
  *
  */
 
+const CHAT_REST := 7 * 24 * 3600
+
+func greet():
+    closed := store.Get(CHAT_CLOSED)
+    at := closed.Len() > 3 ? closed.Substr(0, closed.Len() - 3).ToInt() : 0
+    if chat_open or (time.Now() as int) - at < CHAT_REST:
+        ret
+    end
+    if client.Phone():
+        chat_teaser = true
+    else:
+        open_chat(true)
+    end
+end
+
+func went_back():
+    chat_pushed = false
+    if client.Phone() and chat_open:
+        close_chat()
+    end
+end
+
 pub component AssistantWidget:
     data := AssistantWords() as chat.Widget
-    shown := false
     started := false
     draft := ""
     guest := ""
@@ -23,13 +44,50 @@ pub component AssistantWidget:
     busy := false
     phase := ""
     messages := Vector {} as Vector<chat.Message>
-    teaser := false
-    quiet := false
-    entered := false
     revealed := 0
-    greeted := client.Welcome() as str
+    arrived := 0
+    mount = ():
+        client.OnBack((): went_back() end)
+        ui.SetTimeout((): greet() end, 1200)
+    end
+    change = (chat_open):
+        if chat_open:
+            wants := not chat_quiet
+            if wants:
+                store.Set(CHAT_CLOSED, "")
+            end
+            if client.Phone() and not chat_pushed:
+                chat_pushed = true
+                client.PushState("salamat")
+            end
+            if not started:
+                started = true
+                saved := chat.Restore()
+                guest = saved.guest
+                used = saved.used
+                limit = saved.limit
+                blocked = saved.blocked
+                messages = saved.messages
+                if messages.Len() > 0:
+                    revealed = data.lines.Len()
+                else:
+                    ui.SetTimeout((): revealed = 1 end, 650)
+                    ui.SetTimeout((): revealed = 2 end, 1600)
+                    ui.SetTimeout((): revealed = 3 end, 2700)
+                    ui.SetTimeout((): revealed = data.lines.Len() end, 3800)
+                end
+            end
+            ui.SetTimeout(
+                ():
+                    chat_entered = true
+                    arrived++
+                    chat_typing = wants and not client.Phone()
+                end,
+                30
+            )
+        end
+    end
     box:
-        data greeted = greeted
         position = "fixed"
         bottom = 20
         layer = 40
@@ -41,7 +99,7 @@ pub component AssistantWidget:
         if screen width < 600:
             bottom = 12
         end
-        if shown:
+        if chat_open:
             ChatPanel:
                 data = data
                 messages = messages
@@ -53,19 +111,7 @@ pub component AssistantWidget:
                 limit = limit
                 typed = (v: str): draft = v end
                 revealed = revealed
-                entered = entered
-                dismiss = ():
-                    entered = false
-                    client.Remember(true)
-                    client.PopPanel()
-                    client.After(
-                        250,
-                        ():
-                        shown = false
-                        client.After(0, (): client.Reveal("assistant-launcher") end)
-                        end
-                    )
-                end
+                arrived = arrived
                 ask = (text: str):
                     question := str.Trim(text)
                     if question != "" and not busy and not blocked:
@@ -74,47 +120,47 @@ pub component AssistantWidget:
                         draft = ""
                         busy = true
                         phase = "thinking"
-                        client.After(0, (): client.Bottom("assistant-thread") end)
+                        arrived++
                         chat.Ask(
                             data.api,
                             data.lang,
                             guest,
                             question,
                             (u: chat.Update):
-                            if u.guest != "":
-                            guest = u.guest
-                            end
-                            if u.limit > 0:
-                            used = u.used
-                            limit = u.limit
-                            end
-                            if u.blocked:
-                            blocked = true
-                            end
-                            phase = u.phase
-                            mut answer := u.text
-                            if u.failed != "" and answer == "":
-                            answer = u.failed == "offline" ? data.offline : data.error
-                            end
-                            if answer != "":
-                            messages = chat.Put(messages, asked + 1, false, answer)
-                            end
-                            if u.finished:
-                            busy = false
-                            phase = ""
-                            if used >= limit:
-                            blocked = true
-                            end
-                            chat.Save(guest, used, limit, blocked, messages)
-                            end
-                            client.After(0, (): client.Bottom("assistant-thread") end)
+                                if u.guest != "":
+                                    guest = u.guest
+                                end
+                                if u.limit > 0:
+                                    used = u.used
+                                    limit = u.limit
+                                end
+                                if u.blocked:
+                                    blocked = true
+                                end
+                                phase = u.phase
+                                mut answer := u.text
+                                if u.failed != "" and answer == "":
+                                    answer = u.failed == "offline" ? data.offline : data.error
+                                end
+                                if answer != "":
+                                    messages = chat.Put(messages, asked + 1, false, answer)
+                                end
+                                if u.finished:
+                                    busy = false
+                                    phase = ""
+                                    if used >= limit:
+                                        blocked = true
+                                    end
+                                    chat.Save(guest, used, limit, blocked, messages)
+                                end
+                                arrived++
                             end
                         )
                     end
                 end
             end
         else:
-            if teaser:
+            if chat_teaser:
                 button:
                     id = "assistant-teaser"
                     type = "button"
@@ -136,7 +182,7 @@ pub component AssistantWidget:
                     border = 1, "solid", LINE
                     shadow = 0, 10, 30, rgba(0, 0, 0, 0.18)
                     content = data.teaser
-                    click = (): client.Click("assistant-launcher") end
+                    click = (): open_chat(false) end
                 end
             end
             box:
@@ -154,6 +200,7 @@ pub component AssistantWidget:
                     type = "button"
                     aria label = data.launcher
                     aria expanded = false
+                    focused = chat_left
                     width = 64
                     height = 64
                     radius = 32
@@ -172,62 +219,7 @@ pub component AssistantWidget:
                         min width = 34
                         max width = 34
                     end
-                    click = ():
-                        shown = true
-                        teaser = false
-                        wants := not quiet
-                        quiet = false
-                        if wants:
-                            client.Remember(false)
-                        end
-                        client.PushPanel()
-                        if not started:
-                            started = true
-                            saved := chat.Restore()
-                            guest = saved.guest
-                            used = saved.used
-                            limit = saved.limit
-                            blocked = saved.blocked
-                            messages = saved.messages
-                            if messages.Len() > 0:
-                                revealed = data.lines.Len()
-                            else:
-                                client.After(650, (): revealed = 1 end)
-                                client.After(1600, (): revealed = 2 end)
-                                client.After(2700, (): revealed = 3 end)
-                                client.After(3800, (): revealed = data.lines.Len() end)
-                            end
-                        end
-                        client.After(
-                            30,
-                            ():
-                            entered = true
-                            client.Bottom("assistant-thread")
-                            if wants and not client.Phone():
-                            client.Reveal("assistant-input")
-                            end
-                            end
-                        )
-                    end
-                end
-                button:
-                    id = "assistant-auto"
-                    type = "button"
-                    visible = false
-                    tab index = -1
-                    aria hidden = true
-                    click = ():
-                        quiet = true
-                        client.Click("assistant-launcher")
-                    end
-                end
-                button:
-                    id = "assistant-tease"
-                    type = "button"
-                    visible = false
-                    tab index = -1
-                    aria hidden = true
-                    click = (): teaser = true end
+                    click = (): open_chat(false) end
                 end
                 span:
                     align self = "start"

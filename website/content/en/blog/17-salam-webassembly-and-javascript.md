@@ -137,39 +137,29 @@ The repository holds four complete Workers apps under `tests/en/apps/`: `cloudfl
 For code that has to run in a browser tab and touch the page, Salam has a JavaScript backend. It turns a program into one JavaScript file, minified by default, or into a self-contained HTML page when the output name ends in `.html`:
 
 ```bash
-salam build counter.salam --platform=js --output=counter.js
-salam build counter.salam --platform=js --output=counter.html
+salam build rules.salam --platform=js --output=rules.js
+salam build rules.salam --platform=js --output=rules.html
 ```
 
-The [dom](/std/dom/) package gives Salam code access to the page: creating elements, setting text and attributes, styles, classes, events, timers and animation frames.
+Code that works with a page is written in a `page:` block and built with `--platform=web`. The same backend compiles its handlers, and the page redraws what a handler changed:
 
 ```salam
-import dom
-
 mut clicks := 0
-mut label := 0 as i64
 
-func main:
-    label = dom.Create("p")
-    dom.SetText(label, "No clicks yet")
-    btn := dom.Create("button")
-    dom.SetText(btn, "Click me")
-    dom.OnEvent(btn, "click", ():
-        clicks++
-        dom.SetText(label, "Clicked " + clicks + " times")
-    end)
-    dom.Append(dom.Body(), btn)
-    dom.Append(dom.Body(), label)
+page:
+    title = "Clicks"
+    button: click = (): clicks++ end content = "Click me" end
+    paragraph: content = "Clicked " + clicks + " times" end
 end
 ```
 
-Compiled to `counter.html`, the whole page with its script is under 1 KB. The generated code is plain JavaScript: no WebAssembly, no runtime library to download, and calls such as `dom.SetText` become direct DOM operations. The `tests/en/js` directory holds about a hundred programs that are compiled with `salam build --platform=js`, run, and compared with their expected output.
+Built with `salam build clicks.salam --platform=web`, the page is one file of 7 KB, 3 KB after gzip, with its style and script inside. The generated code is plain JavaScript: no WebAssembly and no runtime library to download. The `tests/en/js` directory holds about a hundred programs that are compiled with `salam build --platform=js`, run, and compared with their expected output.
 
 The JavaScript backend has limits that come from JavaScript itself:
 
 - **64-bit integers.** JavaScript numbers hold integers exactly only up to `2^53`, so `i64`, `u64`, `i128` and `u128` become BigInts on this backend: `9007199254740993 + 2` prints `9007199254740995` in JavaScript, as it does natively. `usize` and `size` stay plain numbers, exact up to `2^53`.
 - **Threads.** `spawn` is not supported on this backend, and the atomic intrinsics become plain reads and writes, since the generated code runs on the page's single thread.
-- **System access.** Files, sockets and processes belong to native and WASI targets. In the browser the `dom` package gives you the page, events, timers, localStorage, the canvas, and generic property and method access to any JavaScript object.
+- **System access.** Files, sockets and processes belong to native and WASI targets. In the browser a page has its events, timers, a canvas to draw on and values that stay after it is closed, and [web.browser](/std/web/browser/) sends requests.
 
 ## Web projects: salam build --platform=web and the page language {#web}
 
@@ -215,7 +205,7 @@ Yes. `salam build app.salam --target=wasm32-wasi` produces a WASI preview 1 modu
 
 ### Does Salam compile to JavaScript?
 
-Yes. `salam build app.salam --platform=js` writes a minified JavaScript file, or a complete HTML page when the output ends in `.html`. The `dom` package gives access to elements, events and timers. Integers in `i64` and `u64` are exact BigInts on this backend, while `usize` stays a plain number.
+Yes. `salam build app.salam --platform=js` writes a minified JavaScript file, or a complete HTML page when the output ends in `.html`. A `page:` program built with `--platform=web` takes events and timers from the `gui.ui` package and changes the page through its variables. Integers in `i64` and `u64` are exact BigInts on this backend, while `usize` stays a plain number.
 
 ### Can I run Salam in the browser without installing anything?
 

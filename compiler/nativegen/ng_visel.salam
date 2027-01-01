@@ -597,7 +597,80 @@ func isel_vcmp(g &: Ng, i: int):
     set_res(g, i, r)
 end
 
+func vfcmp_imm(p: int): int:
+    switch p:
+        FC_OEQ: ret 0 end
+        FC_OGT, FC_OLT: ret 1 end
+        FC_OGE, FC_OLE: ret 2 end
+        FC_UNE: ret 4 end
+        FC_UGE, FC_ULE: ret 5 end
+        FC_UGT, FC_ULT: ret 6 end
+    end
+    ret -1
+end
+
+func isel_vfcmp_x64(g &: Ng, i: int):
+    p := g.i_x[i]
+    sw := p == FC_OGT or p == FC_OGE or p == FC_ULT or p == FC_ULE
+    a := sw ? g.i_b[i] : g.i_a[i]
+    b := sw ? g.i_a[i] : g.i_b[i]
+    k := vfcmp_imm(p)
+    if k < 0:
+        fail(g, "native backend: cannot compare float vectors with predicate " + str_of_int(p))
+        ret
+    end
+    r := vcopy(g, a)
+    m := e_rr(g, M_VOP_RR, fsz(g.t_elem[g.v_ty[a]]), r, use_reg(g, b))
+    g.mc.cc[m] = FO_CMP
+    g.mc.imm[m] = k as i64
+    set_res(g, i, r)
+end
+
+func isel_vfneg(g &: Ng, i: int):
+    f8 := g.t_elem[g.i_ty[i]] == T_F64
+    r := vcopy(g, g.i_a[i])
+    vop(g, 0xEF, r, vsplat_ld(g, f8 ? (1 as i64) << (63 as i64) : 0x80000000 as i64, f8 ? 8 : 4))
+    set_res(g, i, r)
+end
+
+func vsame(g &: Ng, a: int, b: int): bool:
+    if a == b:
+        ret true
+    end
+    if a < 0 or b < 0 or g.v_kind[a] != VK_INS or g.v_kind[b] != VK_INS or g.v_ty[a] != g.v_ty[b]:
+        ret false
+    end
+    da := g.v_def[a]
+    db := g.v_def[b]
+    ret g.i_op[da] == OP_VBCAST and g.i_op[db] == OP_VBCAST and fsame(g, g.i_a[da], g.i_a[db])
+end
+
+func vfmm_of(g &: Ng, i: int): int:
+    m := g.i_a[i]
+    e := g.t_elem[g.i_ty[i]]
+    if g.arch != NG_ARCH_X64 or g.off_fminm or (e != T_F32 and e != T_F64) or m < 0 or
+        g.v_kind[m] != VK_INS:
+        ret -1
+    end
+    d := g.v_def[m]
+    p := g.i_x[d]
+    if g.i_op[d] != OP_FCMP or (p != FC_OGT and p != FC_OLT):
+        ret -1
+    end
+    if vsame(g, g.i_b[i], g.i_a[d]) and vsame(g, g.i_c[i], g.i_b[d]):
+        ret p == FC_OGT ? FO_MAX : FO_MIN
+    end
+    if vsame(g, g.i_b[i], g.i_b[d]) and vsame(g, g.i_c[i], g.i_a[d]):
+        ret p == FC_OGT ? FO_MIN : FO_MAX
+    end
+    ret -1
+end
+
 func isel_vfcmp(g &: Ng, i: int):
+    if g.arch == NG_ARCH_X64:
+        isel_vfcmp_x64(g, i)
+        ret
+    end
     p := g.i_x[i]
     mut a := g.i_a[i]
     mut b := g.i_b[i]
@@ -625,7 +698,12 @@ func isel_float_fn(g &: Ng, i: int, kind: int):
     v := is_vec(g, t)
     x := use_reg(g, g.i_a[i])
     r := v ? wide_reg(g) : xmm(g)
-    m := e_rr(g, M_SQRT, v ? fsz(g.t_elem[t]) : fsz(t), r, x)
+    mut from := x
+    if g.arch == NG_ARCH_X64 or g.arch == NG_ARCH_X86:
+        _c := e_copy(g, r, x)
+        from = r
+    end
+    m := e_rr(g, M_SQRT, v ? fsz(g.t_elem[t]) : fsz(t), r, from)
     g.mc.cc[m] = kind | (v ? FN_VEC : 0)
     set_res(g, i, r)
 end
@@ -727,7 +805,7 @@ func vmm_of_sel(g &: Ng, i: int): int:
 end
 
 func vabs_mark(g &: Ng, i: int):
-    if vmm_of_sel(g, i) >= 0 and g.v_uses[g.i_a[i]] == 1:
+    if (vmm_of_sel(g, i) >= 0 or vfmm_of(g, i) >= 0) and g.v_uses[g.i_a[i]] == 1:
         g.skipi[g.v_def[g.i_a[i]]] = true
     end
     x := vabs_src(g, i)
@@ -778,6 +856,14 @@ func isel_vsel(g &: Ng, i: int):
     end
     m := g.i_a[i]
     bv := g.i_b[i]
+    fo := vfmm_of(g, i)
+    if fo >= 0:
+        rf := vcopy(g, bv)
+        mf := e_rr(g, M_VOP_RR, fsz(g.t_elem[g.i_ty[i]]), rf, use_reg(g, g.i_c[i]))
+        g.mc.cc[mf] = fo
+        set_res(g, i, rf)
+        ret
+    end
     mo := vmm_of_sel(g, i)
     if mo >= 0:
         sw := dies_here(g, g.i_c[i], i) and not dies_here(g, bv, i)
@@ -802,6 +888,12 @@ func isel_vsel(g &: Ng, i: int):
         g.mc.r2[mb] = bsl ? fvr : msk
         g.mc.cc[mb] = bsl ? VB_BSL : VB_BIT
         set_res(g, i, rd)
+        ret
+    end
+    if g.arch == NG_ARCH_X64 and vzero_of(g, g.i_c[i]):
+        rz := vcopy(g, m)
+        vop(g, 0xDB, rz, use_reg(g, bv))
+        set_res(g, i, rz)
         ret
     end
     if vblend_on(g):

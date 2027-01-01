@@ -616,7 +616,12 @@ small struct, or taking one by value, raises the limit too, since inlining
 removes the copies through memory (`image.GetPixel` returns a `Color`). Each function
 then goes through:
 
-1. SROA on struct locals, then mem2reg.
+1. SROA on struct locals, then mem2reg. A struct that is passed by reference to
+   a call is split too, if the callee does not keep the pointer: the fields are
+   written to a copy before the call and read back after it. This is done when
+   the fields are used more often in that loop than the copy costs, as in a
+   4x4 `matrix.MatMul`, where only sizes from 512 reach the call
+   (`SALAM_NG_OFF=sloan`).
 2. A chain of `if x == K: ret C` tests over dense keys (at least five, with
    holes allowed when the fallback returns a constant) becomes one range
    check and a load from a read-only table, bytes when the results fit
@@ -760,7 +765,10 @@ then goes through:
 7. If-conversion of small branches (up to four instructions per arm) into
    `cmov`, except where the result flows into a later address, since a `cmov`
    there would serialize the following load (a binary search keeps its branch
-   for this reason). A division may move ahead of the branch when the same
+   for this reason). The branch goes anyway when its condition is computed
+   without reading memory, as in `v[a < b ? a : b]` with `a` and `b` from
+   arithmetic: nothing is then serialized, and such a branch is hard to
+   predict. A division may move ahead of the branch when the same
    division already ran unconditionally, as in `if n % j == 0: s += n / j`.
    A branch whose arm only tests a second condition before reaching the same
    join (`if pa <= pb and pa <= pc`) first becomes one branch on the `and`
@@ -1737,7 +1745,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz,fxarg,armout,pibulk,rlpath,spdead,revsub,sxsub,kcold,shlmul,lshl,subnar,negmul,fpun,hilo,loadk,iptra,kbimm,logtst,sfcmp,onebig,brdiam,subinv,sgearly,setzr,sccuse,kblate,zeroarg,immarg,amtadd,sgbit,loop32,vpidx,vtwin,kduo,fduo,kmul,kscmp,tcall,subip,zxld,livecnt,pitch,vcomm,dstep,vdown,cfbit,fxwide,cmpsel,lvbase,lvflt,vf3,fcsel,fabsop,fmadd`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,sloan,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz,fxarg,armout,pibulk,rlpath,spdead,revsub,sxsub,kcold,shlmul,lshl,subnar,negmul,fpun,hilo,loadk,iptra,kbimm,logtst,sfcmp,onebig,brdiam,subinv,sgearly,setzr,sccuse,kblate,zeroarg,immarg,amtadd,sgbit,loop32,vpidx,vtwin,kduo,fduo,kmul,kscmp,tcall,subip,zxld,livecnt,pitch,vcomm,dstep,vdown,cfbit,fxwide,cmpsel,lvbase,lvflt,vf3,fcsel,fabsop,fsqrt,fmadd`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the
@@ -2151,7 +2159,8 @@ On x86-64:
   where a multiply counts as 4, a call as 11 and a divide as 21) and the other
   has at most four instructions, the large arm moves behind the function. The
   short path then runs without a taken jump. Smaller arms stay, because moving
-  them made some loops slower;
+  them made some loops slower, except an arm that writes out the full print
+  buffer: it runs once per 64 KB of text and always moves;
 - `pibulk`: partial inlining also splits a function without calls when the part
   that stays behind costs 120 to 320, such as the code for many digits in the
   number printer. The one digit case is then done in the loop;
@@ -2187,7 +2196,9 @@ Loops over float arrays use NEON in more cases, with the same results as the
 scalar loop, NaN and signed zero included:
 
 - `lvflt`: comparisons, selects, negation, absolute value, square root and
-  stores of a value that does not change in the loop have vector forms;
+  stores of a value that does not change in the loop have vector forms. On
+  x86-64 the same switch covers comparisons (`cmpps`), selects (`maxps` and
+  `minps` when the select is a maximum or minimum), negation and those stores;
 - `lvbase`: `p[base + i]`, where `base` does not change in the loop, counts as
   an indexed access;
 - `fcsel`: a branch that only picks one of two floats becomes `fcsel`, so the
@@ -2195,6 +2206,9 @@ scalar loop, NaN and signed zero included:
   next keeps its branch;
 - `fabsop`: a call to the C library's `fabsf` or `fabs` is one `fabs`, and on
   macOS `sqrtf` and `sqrt` are one `fsqrt`;
+- `fsqrt`: the square root helper of the Salam C library is one machine
+  instruction at the call site. On x86 the value is copied first, so the
+  instruction never waits for an older result in the same register;
 - `vf3`: a vector operation writes a third register instead of a copied operand;
 - `fmadd`: a multiplication and the addition or subtraction that uses it become
   one `fmadd` or `fmla` when both carry `contract` in the IR. The compiler sets

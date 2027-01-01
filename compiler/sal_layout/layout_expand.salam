@@ -3070,6 +3070,41 @@ func lo_place_content(
     fb.Free()
 end
 
+// The name gui.ui has in the file being expanded, or "". The files of a project
+// also see the imports of its main file.
+func lo_ui_name(ex &: LoExpand, a &: at.Ast): str:
+    each prog in [ex.cur_prog, ex.root_prog]:
+        if prog == 0:
+            continue
+        end
+        repeat at.ChildCount(a, prog) in i:
+            d := at.Get(a, at.Child(a, prog, i))
+            if d.kind == at.AST_IMPORT and d.value_str.Len() == 0 and
+                (str.Equals(d.name, "gui.ui") or str.Equals(d.name, "رابط گرافیکی.رابط کاربری")):
+                ret lo_port_tail(d.name)
+            end
+        end
+    end
+    ret ""
+end
+
+// The function a handler names: one of this file, or else of the main file.
+func lo_named_func(ex &: LoExpand, a &: at.Ast, name: str): int:
+    each prog in [ex.cur_prog, ex.root_prog]:
+        if prog == 0:
+            continue
+        end
+        repeat at.ChildCount(a, prog) in i:
+            id := at.Child(a, prog, i)
+            d := at.Get(a, id)
+            if d.kind == at.AST_FUNC_DEF and str.Equals(d.name, name):
+                ret id
+            end
+        end
+    end
+    ret 0
+end
+
 // lo_event_type gives the name gui.ui has in this file when a parameter is its
 // Event, and "" for any other type.
 func lo_event_type(ex &: LoExpand, a &: at.Ast, params: Vector<int>): str:
@@ -3081,15 +3116,9 @@ func lo_event_type(ex &: LoExpand, a &: at.Ast, params: Vector<int>): str:
         ret ""
     end
     name := at.Get(a, ty).name
-    repeat at.ChildCount(a, ex.cur_prog) in i:
-        d := at.Get(a, at.Child(a, ex.cur_prog, i))
-        if d.kind == at.AST_IMPORT and d.value_str.Len() == 0 and
-            (str.Equals(d.name, "gui.ui") or str.Equals(d.name, "رابط گرافیکی.رابط کاربری")):
-            pkg := lo_port_tail(d.name)
-            if str.Equals(name, pkg + ".Event") or str.Equals(name, pkg + ".رخداد"):
-                ret pkg
-            end
-        end
+    pkg := lo_ui_name(ex, a)
+    if pkg.Len() > 0 and (str.Equals(name, pkg + ".Event") or str.Equals(name, pkg + ".رخداد")):
+        ret pkg
     end
     ret ""
 end
@@ -3118,37 +3147,34 @@ func lo_event_value(ex &: LoExpand, a &: at.Ast, vid: int): int:
     end
     v := at.Get(a, vid)
     if v.kind == at.AST_IDENTIFIER:
-        repeat at.ChildCount(a, ex.cur_prog) in i:
-            d := at.Get(a, at.Child(a, ex.cur_prog, i))
-            if d.kind != at.AST_FUNC_DEF or not str.Equals(d.name, v.name):
-                continue
-            end
-            pkg := lo_event_type(ex, a, d.list)
-            if pkg.Len() == 0:
-                ret vid
-            end
-            call := at.NewNode(a, at.AST_CALL)
-            copy_span(a, call, vid)
-            mut cn := at.Get(a, call)
-            cn.a = at.Clone(a, vid)
-            at.Put(a, call, cn)
-            at.AddChild(a, call, lo_event_read(a, pkg, vid))
-            stm := at.NewNode(a, at.AST_EXPR_STMT)
-            copy_span(a, stm, vid)
-            mut sn := at.Get(a, stm)
-            sn.a = call
-            at.Put(a, stm, sn)
-            blk := at.NewNode(a, at.AST_BLOCK)
-            copy_span(a, blk, vid)
-            at.AddChild(a, blk, stm)
-            lam := at.NewNode(a, at.AST_LAMBDA)
-            copy_span(a, lam, vid)
-            mut ln := at.Get(a, lam)
-            ln.a = blk
-            at.Put(a, lam, ln)
-            ret lam
+        fid := lo_named_func(ex, a, v.name)
+        if fid == 0:
+            ret vid
         end
-        ret vid
+        pkg := lo_event_type(ex, a, at.Get(a, fid).list)
+        if pkg.Len() == 0:
+            ret vid
+        end
+        call := at.NewNode(a, at.AST_CALL)
+        copy_span(a, call, vid)
+        mut cn := at.Get(a, call)
+        cn.a = at.Clone(a, vid)
+        at.Put(a, call, cn)
+        at.AddChild(a, call, lo_event_read(a, pkg, vid))
+        stm := at.NewNode(a, at.AST_EXPR_STMT)
+        copy_span(a, stm, vid)
+        mut sn := at.Get(a, stm)
+        sn.a = call
+        at.Put(a, stm, sn)
+        blk := at.NewNode(a, at.AST_BLOCK)
+        copy_span(a, blk, vid)
+        at.AddChild(a, blk, stm)
+        lam := at.NewNode(a, at.AST_LAMBDA)
+        copy_span(a, lam, vid)
+        mut ln := at.Get(a, lam)
+        ln.a = blk
+        at.Put(a, lam, ln)
+        ret lam
     end
     if v.kind != at.AST_LAMBDA or v.a == 0:
         ret vid
@@ -3335,9 +3361,14 @@ func expand_item(
         cn.c = item.c
         cn.a = subst_value(a, item.a, fr)
         web := g_lo_web_state and not g_lo_native_scopes
-        mut row := LoRow { body = item.b }
+        mut loop := item
+        if web and lo_state_any(a, item.b):
+            loop.b = at.Clone(a, item.b)
+            lo_state_rows(ex, a, loop.b, fr)
+        end
+        mut row := LoRow { body = loop.b }
         if web:
-            row = lo_row_prepare(ex, a, item)
+            row = lo_row_prepare(ex, a, loop)
         end
         if row.used and not row.ranged and
             (item.c == 0 or str.Equals(at.Get(a, item.c).name, "_")):
@@ -3602,14 +3633,7 @@ func lo_bind_type(raw: str): str:
 end
 
 func lo_bind_expand(
-    ex &: LoExpand,
-    a &: at.Ast,
-    out &: Vector<int>,
-    iid: int,
-    container: int,
-    fr &: LoFrame,
-    dir: str,
-    depth: int
+    ex &: LoExpand, a &: at.Ast, out &: Vector<int>, iid: int, container: int, fr &: LoFrame
 ):
     item := at.Get(a, iid)
     fa := str.Equals(item.name, "پیوند") or ex.pack == lp.LP_FA
@@ -3669,7 +3693,7 @@ func lo_bind_expand(
     vn.name = checkbox ? (fa ? "تیک خورده" : "checked") : (area ? (fa ? "محتوا" : "content") : (fa ? "مقدار" : "value"))
     vn.a = at.Clone(a, target)
     at.Put(a, vattr, vn)
-    expand_item(ex, a, out, vattr, fr, dir, depth)
+    out.Push(vattr)
     hattr := at.Clone(a, iid)
     mut hn := at.Get(a, hattr)
     hn.name = checkbox ? (fa ? "تغییر" : "change") : (fa ? "ورودی" : "input")
@@ -3684,7 +3708,7 @@ func lo_bind_expand(
     end
     hn.a = lo_bind_lambda(a, iid, target, fa, checkbox, pname)
     at.Put(a, hattr, hn)
-    expand_item(ex, a, out, hattr, fr, dir, depth)
+    out.Push(hattr)
 end
 
 // 'draw = f' on a canvas is the attribute 'data drawn = ui.Drawing(f)'. The
@@ -3706,14 +3730,7 @@ func lo_draw_expand(
         ex.errors++
         ret
     end
-    mut pkg := ""
-    repeat at.ChildCount(a, ex.cur_prog) in i:
-        d := at.Get(a, at.Child(a, ex.cur_prog, i))
-        if d.kind == at.AST_IMPORT and d.value_str.Len() == 0 and
-            (str.Equals(d.name, "gui.ui") or str.Equals(d.name, "رابط گرافیکی.رابط کاربری")):
-            pkg = lo_port_tail(d.name)
-        end
-    end
+    pkg := lo_ui_name(ex, a)
     if pkg.Len() == 0:
         lo_err_at(ex, a, iid, ex.cur_file, i18.Tr(
                 "'draw' needs the package that has the painter; write 'import gui.ui' at the top of this file"
@@ -3743,14 +3760,19 @@ func lo_draw_expand(
     expand_item(ex, a, out, attr, fr, dir, depth)
 end
 
-func lo_live_store(a &: at.Ast, target: int, value: bool): int:
+func lo_live_bool(a &: at.Ast, value: bool, from: int): int:
     lit := at.NewNode(a, at.AST_LITERAL)
-    copy_span(a, lit, target)
+    copy_span(a, lit, from)
     at.SetOp(a, lit, value ? tok.TK_KW_TRUE : tok.TK_KW_FALSE)
     mut v := tok.ValueNone()
     v.kind = tok.TV_BOOL
     v.bval = value
     at.SetTokenValue(a, lit, v)
+    ret lit
+end
+
+func lo_live_store(a &: at.Ast, target: int, value: bool): int:
+    lit := lo_live_bool(a, value, target)
     asg := at.NewNode(a, at.AST_ASSIGN)
     copy_span(a, asg, target)
     at.SetOp(a, asg, tok.TK_ASSIGN)
@@ -3774,6 +3796,21 @@ func lo_live_written(a &: at.Ast, container: int, name: str): int:
         end
     end
     ret 0
+end
+
+// The place of a state attribute in the table, or -1 when it is a plain one here.
+func lo_live_of(a &: at.Ast, container: int, attr: at.Node): int:
+    i := lp.LiveAttr(attr.name)
+    if i < 0 or attr.a == 0:
+        ret -1
+    end
+    only := lp.LiveAt(i).only
+    if only.Len() > 0 and (at.KindOf(a, attr.a) == at.AST_LITERAL or
+        only.Find("|" + at.Get(a, container).name + "|") < 0 or
+        lo_live_written(a, container, lp.LiveAt(i).data) != 0):
+        ret -1
+    end
+    ret i
 end
 
 func lo_live_done(done: Vector<int>, id: int): bool:
@@ -3852,6 +3889,52 @@ func lo_live_handler(
     ret attr
 end
 
+// 'x = v.ToInt()' as the handler of a state that is a number.
+func lo_live_number(a &: at.Ast, iid: int, fa: bool, kind: str): int:
+    lam := lo_bind_lambda(a, iid, at.Get(a, iid).a, fa, false, K_LO_BIND_PARAM)
+    asg := at.Child(a, at.Get(a, lam).a, 0)
+    whole := str.Equals(kind, "int")
+    m := at.NewNode(a, at.AST_MEMBER)
+    copy_span(a, m, iid)
+    at.SetName(a, m, fa ? (whole ? "به صحیح" : "به اعشار") : (whole ? "ToInt" : "ToFloat"))
+    mut mn := at.Get(a, m)
+    mn.a = at.Get(a, asg).b
+    at.Put(a, m, mn)
+    call := at.NewNode(a, at.AST_CALL)
+    copy_span(a, call, iid)
+    mut cn := at.Get(a, call)
+    cn.a = m
+    at.Put(a, call, cn)
+    mut an := at.Get(a, asg)
+    an.b = call
+    at.Put(a, asg, an)
+    ret lam
+end
+
+func lo_live_attr(a &: at.Ast, iid: int, name: str, value: int): int:
+    attr := at.Clone(a, iid)
+    mut an := at.Get(a, attr)
+    an.name = name
+    an.a = value
+    at.Put(a, attr, an)
+    ret attr
+end
+
+// The page itself has no attribute that changes, so a hidden element holds the
+// number and stands for the page.
+func lo_live_whole(a &: at.Ast, iid: int, value: int, back: int): int:
+    el := at.NewNode(a, at.AST_LAYOUT_ELEMENT)
+    copy_span(a, el, iid)
+    at.SetName(a, el, "box")
+    at.AddChild(a, el, lo_live_attr(a, iid, "hidden", lo_live_bool(a, true, iid)))
+    at.AddChild(a, el, lo_live_attr(a, iid, "data whole", mk_str(a, "1", iid)))
+    at.AddChild(a, el, value)
+    if back != 0:
+        at.AddChild(a, el, back)
+    end
+    ret el
+end
+
 // 'focused = typing' is the attribute 'data focused = typing ? "1" : "0"', which
 // the page script or gui.ui acts on when it changes, and two handlers that write
 // what the element did back into 'typing'.
@@ -3861,15 +3944,14 @@ func lo_live_expand(
     out &: Vector<int>,
     iid: int,
     container: int,
-    fr &: LoFrame,
-    dir: str,
-    depth: int,
-    done &: Vector<int>
+    done &: Vector<int>,
+    fr &: LoFrame
 ):
     item := at.Get(a, iid)
     live := lp.LiveAt(lp.LiveAttr(item.name))
     el := at.Get(a, container)
-    if el.kind != at.AST_LAYOUT_ELEMENT:
+    whole := el.kind == at.AST_LAYOUT_BLOCK and str.StartsWith(live.data, "data scroll")
+    if el.kind != at.AST_LAYOUT_ELEMENT and not whole:
         lo_err_at(ex, a, iid, ex.cur_file, co.Format1(
                 i18.Tr("'%s' cannot be used inside 'if' or 'each': put it directly on the element"),
                 co.ArgStr(item.name)
@@ -3886,12 +3968,47 @@ func lo_live_expand(
         ex.errors++
         ret
     end
+    if live.text and not (str.Equals(el.name, "input") or str.Equals(el.name, "ورودی")):
+        lo_err_at(ex, a, iid, ex.cur_file, co.Format1(
+                i18.Tr("'%s' works only on a text field"), co.ArgStr(item.name)
+            ))
+        ex.errors++
+        ret
+    end
     if at.KindOf(a, item.a) == at.AST_LITERAL or at.KindOf(a, item.a) == at.AST_LAMBDA:
         lo_err_at(ex, a, iid, ex.cur_file, co.Format1(
                 i18.Tr("'%s' needs a variable of the page or a condition on one, not a fixed value"),
                 co.ArgStr(item.name)
             ))
         ex.errors++
+        ret
+    end
+    // A component may be given a fixed value or a condition, which cannot be written.
+    tk := at.KindOf(a, subst_value(a, item.a, fr))
+    two_way := tk == at.AST_IDENTIFIER or tk == at.AST_MEMBER or tk == at.AST_INDEX
+    if live.num.Len() > 0:
+        lo_live_note_number(live.data)
+        text := at.NewNode(a, at.AST_BINARY)
+        copy_span(a, text, iid)
+        at.SetOp(a, text, tok.TK_PLUS)
+        mut tn := at.Get(a, text)
+        tn.a = mk_str(a, "", iid)
+        tn.b = at.Clone(a, item.a)
+        at.Put(a, text, tn)
+        value := lo_live_attr(a, iid, live.data, text)
+        mut back := 0
+        if two_way:
+            fa := ex.pack == lp.LP_FA or str.Equals(item.name, live.fa)
+            back = lo_live_attr(a, iid, live.yes, lo_live_number(a, iid, fa, live.num))
+        end
+        if whole:
+            out.Push(lo_live_whole(a, iid, value, back))
+            ret
+        end
+        out.Push(value)
+        if back != 0:
+            out.Push(back)
+        end
         ret
     end
     g_lo_live_used = true
@@ -3902,20 +4019,94 @@ func lo_live_expand(
     vn.b = mk_str(a, "1", iid)
     vn.c = mk_str(a, "0", iid)
     at.Put(a, val, vn)
-    attr := at.Clone(a, iid)
-    mut an := at.Get(a, attr)
-    an.name = live.data
-    an.a = val
-    at.Put(a, attr, an)
-    expand_item(ex, a, out, attr, fr, dir, depth)
-    tk := at.KindOf(a, item.a)
-    if tk == at.AST_IDENTIFIER or tk == at.AST_MEMBER or tk == at.AST_INDEX:
-        expand_item(
-            ex, a, out, lo_live_handler(ex, a, iid, container, live.yes, true, done), fr, dir, depth
-        )
-        expand_item(
-            ex, a, out, lo_live_handler(ex, a, iid, container, live.no, false, done), fr, dir, depth
-        )
+    out.Push(lo_live_attr(a, iid, live.data, val))
+    if two_way:
+        out.Push(lo_live_handler(ex, a, iid, container, live.yes, true, done))
+        out.Push(lo_live_handler(ex, a, iid, container, live.no, false, done))
+    end
+end
+
+// The attributes of an element, with 'bind' and the ones that hold state both
+// ways turned into a value and the handlers that write it back.
+func lo_state_items(ex &: LoExpand, a &: at.Ast, container: int, fr &: LoFrame): Vector<int>:
+    mut items := Vector {} as Vector<int>
+    mut done := Vector {} as Vector<int>
+    defer done.Free()
+    repeat at.ChildCount(a, container) in i:
+        cid := at.Child(a, container, i)
+        ci := at.Get(a, cid)
+        if ci.kind == at.AST_LAYOUT_ATTR and lo_live_of(a, container, ci) >= 0:
+            lo_live_expand(ex, a, items, cid, container, done, fr)
+        end
+    end
+    repeat at.ChildCount(a, container) in i:
+        cid := at.Child(a, container, i)
+        ci := at.Get(a, cid)
+        if ci.kind == at.AST_LAYOUT_ATTR and ci.a != 0:
+            if lo_live_of(a, container, ci) >= 0:
+                // 'details' keeps 'open' too, so its first HTML is right without a script.
+                if ci.name == "open" or ci.name == "باز":
+                    el := at.Get(a, container).name
+                    if el == "details" or el == "جزئیات":
+                        items.Push(cid)
+                    end
+                end
+                continue
+            end
+            if lo_live_done(done, cid):
+                continue
+            end
+            if is_bind_attr(ci.name):
+                lo_bind_expand(ex, a, items, cid, container, fr)
+                continue
+            end
+        end
+        items.Push(cid)
+    end
+    ret items
+end
+
+func lo_state_any(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAYOUT_ATTR:
+        ret is_bind_attr(n.name) or lp.LiveAlways(n.name) or
+            (lp.LiveAttr(n.name) >= 0 and at.KindOf(a, n.a) != at.AST_LITERAL)
+    end
+    if n.kind == at.AST_LAMBDA:
+        ret false
+    end
+    if lo_state_any(a, n.b) or lo_state_any(a, n.c):
+        ret true
+    end
+    each c in n.list:
+        if lo_state_any(a, c):
+            ret true
+        end
+    end
+    ret false
+end
+
+// The same on every element below 'nid', before the handlers of a row learn
+// which row they are in.
+func lo_state_rows(ex &: LoExpand, a &: at.Ast, nid: int, fr &: LoFrame):
+    if nid == 0 or not lo_state_any(a, nid):
+        ret
+    end
+    mut n := at.Get(a, nid)
+    if n.kind == at.AST_LAYOUT_ELEMENT:
+        items := lo_state_items(ex, a, nid, fr)
+        n = at.Get(a, nid)
+        n.list.Free()
+        n.list = items
+        at.Put(a, nid, n)
+    end
+    lo_state_rows(ex, a, n.b, fr)
+    lo_state_rows(ex, a, n.c, fr)
+    repeat at.ChildCount(a, nid) in i:
+        lo_state_rows(ex, a, at.Child(a, nid, i), fr)
     end
 end
 
@@ -3937,25 +4128,11 @@ func expand_items(
         ex.too_deep = true
         ret
     end
-    mut done := Vector {} as Vector<int>
-    defer done.Free()
-    repeat at.ChildCount(a, container) in i:
-        cid := at.Child(a, container, i)
+    mut items := lo_state_items(ex, a, container, fr)
+    defer items.Free()
+    repeat items.Len() in i:
+        cid := items.Get(i)
         ci := at.Get(a, cid)
-        if ci.kind == at.AST_LAYOUT_ATTR and lp.LiveAttr(ci.name) >= 0 and ci.a != 0:
-            lo_live_expand(ex, a, out, cid, container, fr, dir, depth, done)
-        end
-    end
-    repeat at.ChildCount(a, container) in i:
-        cid := at.Child(a, container, i)
-        ci := at.Get(a, cid)
-        if ci.kind == at.AST_LAYOUT_ATTR and ((lp.LiveAttr(ci.name) >= 0 and ci.a != 0) or lo_live_done(done, cid)):
-            continue
-        end
-        if ci.kind == at.AST_LAYOUT_ATTR and is_bind_attr(ci.name) and ci.a != 0:
-            lo_bind_expand(ex, a, out, cid, container, fr, dir, depth)
-            continue
-        end
         if ci.kind == at.AST_LAYOUT_ATTR and is_draw_attr(ci.name) and ci.a != 0:
             lo_draw_expand(ex, a, out, cid, container, fr, dir, depth)
             continue

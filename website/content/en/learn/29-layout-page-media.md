@@ -35,7 +35,7 @@ A phone and a large monitor do not need the same file. `srcset` lists several ve
 
 {{example.web-media-srcset}}
 
-The files in this example do not exist, so the browser draws nothing. It still decides which one it would load, and the function named after `error =` runs when the image cannot be loaded and reads that choice from the `currentSrc` property of the image. On a screen with twice the pixels you would read the second name.
+The files in this example do not exist, so the browser draws nothing. It still decides which one it would load, and the function named after `error =` runs when that file cannot be loaded. To see which file it asked for, open the Network tab of the browser's developer tools and load the page again. On a screen with twice the pixels you find the second name there.
 
 When the versions are not the same picture, for example a wide crop for a desktop and a tall one for a phone, use `picture`. Inside it, each `source` has a `media` condition and a `srcset`, and the browser takes the first source whose condition is true. The last child is always a normal `image`: it is the fallback and it carries the description. A `source` can also have a `type`, such as `image/webp`, so that browsers that do not know the format skip it.
 
@@ -73,7 +73,7 @@ A frame can bring a stranger's code into your page, so lock it down with `sandbo
 
 ## Canvas, SVG and math {#drawing}
 
-`canvas` is a blank rectangle you draw on with code. Set its size with the `width` and `height` attributes, which are the number of pixels of the drawing surface. A size set with CSS only stretches those pixels, and the drawing turns blurry. Drawing itself is done through the `dom` package. `dom.GetContext(canvas, "2d")` returns the drawing tool, `dom.SetStr` sets a property of it such as `fillStyle`, and `dom.Call4` calls one of its methods with four numbers. The example stamps a square where you click: `dom.GetNum(e, "offsetX")` reads the click position inside the canvas from the event. The two functions above the page, `stamp` and `wipe`, are connected to the canvas and the button with `click = stamp` and `click = wipe`.
+`canvas` is a blank rectangle you draw on with code. Set its size with the `width` and `height` attributes, which are the number of pixels of the drawing surface. A size set with CSS only stretches those pixels, and the drawing turns blurry. The drawing itself is a function in the attribute `draw`. It gets a `ui.Painter`, the drawing tool: `FillStyle` sets the color and `FillRect` paints a rectangle from its left, top, width and height. The example stamps a square where you click. `e.local_x` and `e.local_y` are the click position inside the canvas, and the click handler adds them to the list `spots`. Whenever a variable that `draw` reads changes, the canvas is cleared and `draw` runs again, so it paints one square for every item of the list. The Clear button only empties the list.
 
 {{example.web-media-canvas}}
 
@@ -1349,7 +1349,7 @@ object: form = "order" url = "widget.svg" type = "image/svg+xml" width = 200 hei
 
 ### `canvas` _(Persian: `بوم`; HTML: `<canvas>`)_ {#el-canvas}
 
-A blank drawing surface (HTML `canvas`). You draw on it with code, through `dom.GetContext`. Give it an `id` so the code can find it, and set its size with the attributes, not with CSS.
+A blank drawing surface (HTML `canvas`). You draw on it with code, in a function that you give to its `draw` attribute. Set its size with the attributes, not with CSS.
 
 ```salam
 canvas: id = "pad" width = 300 height = 150 background = "#f1f5f9" end
@@ -1454,4 +1454,4 @@ math: content = "<msqrt><mi>x</mi></msqrt><mo>=</mo><mfrac><mn>1</mn><mn>2</mn><
 - Write a page with a table of contents: a list of links that point with `#` to three headings further down. Add a link at the bottom that goes back to the top.
 - Draw your own picture in an `svg`: a house from a `rect`, a `polygon` for the roof and a `circle` for the sun. Then change the `width` and `height` but keep the `view box`, and watch it scale.
 - Change the image map so that the red square is a `link` to a heading on the same page, and add a third hotspot with `poly`.
-- Open the canvas example, make the stamp a different color on every click by using `dom.Random()`, and add a second button that fills the whole canvas.
+- Open the canvas example, add a color to `Spot` and make every second stamp red, and add a second button that fills the whole canvas.

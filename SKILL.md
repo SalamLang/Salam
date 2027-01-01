@@ -2149,15 +2149,19 @@ KVDelete`). Reconnecting is opt in: set `opts.max_reconnects` (negative =
   `S3ListPrefix` returns one page of 1000), **`google`** (service account
   `ParseServiceAccount AccessToken Authorization`), **`telegram.bot`**
   (`NewBot SendMessage SendPhoto Poll SetWebhook InlineKeyboardMarkup ...`;
-  every call is a GET, so no local file upload, and `Poll` never returns),
+  every call is a POST; `SendPhoto` and friends take a URL or `file_id`,
+  `SendPhotoFile`/`SendPhotoBytes` and the document, video, audio and voice
+  pairs upload; `Poll` never returns),
   **`webpush`** (`GenerateKeys KeysFrom Send`; new keys break every
   subscription), **`webhook`** (`VerifyHex VerifyBase64 CheckStripe CheckSlack`; check the raw body before parsing, `CheckStripe` takes `now` and a tolerance and returns a `Verdict`; it cannot spot a repeated event, keep the event id), **`graphql`** server (`Parse Execute SetResolver HandleHttp`; subscriptions run once; resolvers run field by field, so batch
   your loads), **`grpc`** (`Dial UnaryCall NewServer RegisterMethod Serve`;
   the server is h2c only, one call at a time), **`rpc`** (JSON-RPC 2.0 and
   MessagePack-RPC: `Register NewServer HandleText Call DialClient`).
-- Browser/JS targets: **`dom`** (`ById Query QueryAll SetText SetHtml SetStyle OnEvent OffEvent SetTimeout EveryFrame Store*`; a missing element
-  is JS null, not 0, so test `Exists(id)`; never `SetHtml` user text),
-  **`web.canvas`** (`Of Get FillRect BeginPath MoveTo LineTo Arc Fill FillText DrawImage`; paths pile up until `BeginPath`; web only, prefer `draw = (p: ui.Painter): ... end` on a `canvas`, which has the same commands, redraws when the state it reads changes and also works in native apps), **`web.keys`**
+- Browser/JS targets: there is no `dom` and no `web.canvas` package, importing
+  them is an error. Change a variable and the page follows; events are
+  `(e: ui.Event)`, drawing is `draw = (p: ui.Painter): ... end` on a `canvas`,
+  timers are `ui.SetTimeout` and `ui.OnFrame`, saved values are in `store`; all
+  of it also works in native apps. Web only: **`web.keys`**
   (`Init Track Down Pressed`), **`node`** (Node.js interop: `Require GetProp CallS1 ...`; handles are `i64`, every number is f64). **`web`** itself
   holds the `Color Length Url` value types the layout DSL uses (§9); it is
   not a server.
@@ -2879,11 +2883,17 @@ key (see below), and with it each component instance keeps its variables when
 rows are inserted, removed or reordered. Writes it cannot see (inside another
 package, through a pointer or a second name for a Vector) need
 `ui.Invalidate()`; `ui.ScopeRuns()` counts re-runs for tests. A handler
-that needs its event takes `(e: ui.Event)` (`e.key`, `e.value`, `e.checked`,
-`e.local_x`, `e.Prevent()`, `e.Stop()`), the same on web and native. Facts of an
-element are state too, both ways: `focused = editing`, `in view = seen`, and
+that needs its event takes `(e: ui.Event)` (`e.key`, `e.code` for
+shortcuts, `e.ctrl`, `e.shift`, `e.value`, `e.checked`, `e.text`, `e.local_x`,
+`e.Prevent()`, `e.Stop()`), the same on web and native. Facts of an element are state too, both ways: `focused = editing`, `in view = seen`, and
 `paused = stopped` on `video`/`audio` (a condition such as `focused = cur == i`
-goes one way); events `view enter`/`view leave`. Prefer them to `ui.ById`. A written
+goes one way); events `view enter`/`view leave`. Numbers too: `scroll top`/`scroll
+start` (box or `page:`), `selection start`/`selection end` (bytes, text field),
+`play position`/`volume` (f64, media). `open = asking` on `dialog`, `alert dialog`,
+`sheet`, `drawer`, `details` opens, closes and follows (a question before an
+action). The window is read with `page.width`, `page.height`, `page.compact`,
+`page.dark`, ... anywhere in a page (read-only, redrawn on resize). Prefer them
+to `ui.ById`. A written
 variable needs a visible type: a literal, a typed parameter or
 `value as Type` (`items := Vector {} as Vector<str>`). It works on the web
 too, in the page block built by `salam build --platform=web`: each instance renders
@@ -3016,7 +3026,7 @@ A component reads server data with `data := load(Forecast(city))` (Persian
 arrives; ssr sends the answer in the page. The argument must be one direct
 call of a server func (E308) that returns a value and does not throw (E309).
 Handlers still call server funcs directly to change data, and every `load`
-fetches again after that. Calls into `dom`, `web.canvas` or `web.browser`
+fetches again after that. Calls into `web.browser`
 belong in `mount` or a handler, never in the render body of a component
 (W320): a server render has no browser. `salam check` notes W328 for
 `router = "hash"` (it rules out `ssr`).
@@ -3319,8 +3329,8 @@ Persian, are in `docs/LAYOUT_ELEMENTS.md`):
 - Overlay: `tabs` (`tab list`, `tab trigger`, `tab content`), `accordion`,
   `collapsible`, `dialog`, `alert dialog`, `sheet`, `drawer`, `popover`,
   `tooltip`, `hover card`, `dropdown menu`, `context menu`, `menubar`,
-  `navigation menu`. Open a dialog with `button: opens = "dlg" end` and close it
-  with `closes = true`.
+  `navigation menu`. Open a dialog with `open = state`, or with
+  `button: opens = "dlg" end` and `closes = true`.
 - Extras: `toaster` (`button: toast = "Saved"`), `command`, `calendar`,
   `date picker`, `carousel`, `resizable`, `sidebar provider` and the sidebar
   parts, `chart`, `theme toggle`.
@@ -4040,7 +4050,7 @@ Common packages: `str` `رشته`, `math` `ریاضی`, `os` `سیستم عام�
 (imported as `شبکه.اچ تی تی پی`), `web` `وب`, `db` `دیتابیس`,
 `db/typesense` `تایپسنس` (imported as `دیتابیس.تایپسنس`),
 `db/meilisearch` `میلیسرچ` (imported as `دیتابیس.میلیسرچ`),
-`db/opensearch` `اپن سرچ` (imported as `دیتابیس.اپن سرچ`), `dom` `دام`,
+`db/opensearch` `اپن سرچ` (imported as `دیتابیس.اپن سرچ`),
 `term` `پایانه`, `cli` `خط فرمان`, `audio` `صدا`, `audio/wav` `ویو`
 (imported as `صدا.ویو`), `audio/dsp` `پردازش سیگنال` (imported as
 `صدا.پردازش سیگنال`), `audio/codec` `کدک` (imported as `صدا.کدک`),

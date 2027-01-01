@@ -34,6 +34,24 @@ docker run --rm salam-blood
 | `BENCH_V3` | set it to compare `x86-64-v3` builds instead of plain x86-64 | |
 | `BENCH_WORK` | where binaries are built | `/tmp/salam_versus_work` |
 
+## Blood's own suite
+
+`benchmark/bvr` is a Salam port of BVR-41, the 41 workloads in `bench/bvr` of the Blood repository.
+It uses Blood's input sizes, checks every checksum against Blood's `sums.tsv`, and prints the same
+`ROW <name> <checksum> <median ns>` start of a line as Blood does:
+
+```sh
+export BVR_SUMS=/path/to/blood/bench/bvr/sums.tsv
+export BVR_ZSTD_FRAME=/path/to/blood/bench/bvr/fixtures/zstd_frame.bin
+./salam build benchmark/bvr/main.salam --release --output=bvr
+./bvr                      # every row, each in its own process
+./bvr --only vec_push      # one row
+```
+
+A row that Blood writes with its standard library uses `std` here. Where `std` has no such function
+(unsigned parse, popcount, UTF-8 check), or where it would measure the text again on every call
+(search from an offset), the port has a short local function instead.
+
 ## Rules
 
 - Salam is a plain `salam build --release`. Blood is the faster of `--lto off` and `--lto thin` for

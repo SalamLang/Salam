@@ -1,0 +1,255 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import sync
+
+extern:
+    func malloc(n: u64): void*
+    func calloc(count: u64, size: u64): void*
+    func realloc(p: void*, n: u64): void*
+    func free(p: void*)
+end
+
+if SALAM_LIBC_SALAM:
+    extern:
+        func malloc_trim(pad: u64): int
+    end
+end
+
+const SLOTS := 1500
+const SHARED := 64
+
+mut shared := Vector {} as Vector<Slot>
+mut gate := sync.Mutex {}
+mut bad := 0
+
+struct Slot:
+    pub at: u8* = null
+    pub len: i64 = 0
+    pub mark: int = 0
+end
+
+if not SALAM_LIBC_SALAM:
+    func malloc_trim(_pad: u64): int: ret 0 end
+end
+
+func next(seed &: u64): i64:
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    ret (seed >> 1) as i64
+end
+
+func stamp(mark: int, i: i64): u8: ret ((mark as i64) * 31 + i * 7 + (i >> 8)) as u8 end
+
+func fill(p: u8*, start: i64, stop: i64, mark: int):
+    mut i := start
+    until i < stop:
+        p[i] = stamp(mark, i)
+        i++
+    end
+end
+
+func wrong(p: u8*, len: i64, mark: int): int:
+    mut n := 0
+    mut i := 0 as i64
+    until i < len:
+        if p[i] != stamp(mark, i): n++ end
+        i++
+    end
+    ret n
+end
+
+func dirty(p: u8*, len: i64): int:
+    mut n := 0
+    mut i := 0 as i64
+    until i < len:
+        if p[i] != 0: n++ end
+        i++
+    end
+    ret n
+end
+
+func crooked(p: u8*): int: ret ((p as u64) & ((size(void*) as u64) * 2 - 1)) != 0 ? 1 : 0 end
+
+func pick(seed &: u64): i64:
+    kind := next(seed) % 100
+    r := next(seed)
+    if kind < 70: ret r % 200 + 1 end
+    if kind < 90: ret r % 1100 + 1 end
+    if kind < 96: ret (1 as i64) << (r % 9 + 4) end
+    if kind < 98: ret ((1 as i64) << (r % 9 + 4)) + 1 end
+    if kind < 99: ret r % 20000 + 1 end
+    ret r % 300000 + 1
+end
+
+func churn(start: u64, steps: int, share: bool): int:
+    mut seed := start
+    mut faults := 0
+    mut slots := Vector {} as Vector<Slot>
+    repeat SLOTS: slots.Push(Slot {}) end
+    repeat steps in step:
+        k := (next(seed) % SLOTS) as int
+        mut s := slots.Get(k)
+        what := next(seed) % 8
+        if s.at == null:
+            s.len = pick(seed)
+            s.mark = (next(seed) % 200) as int
+            if what < 3:
+                s.at = calloc(1, s.len as u64) as u8*
+                faults += dirty(s.at, s.len)
+            else what == 3:
+                s.at = realloc(null, s.len as u64) as u8*
+            else:
+                s.at = malloc(s.len as u64) as u8*
+            end
+            faults += crooked(s.at)
+            fill(s.at, 0, s.len, s.mark)
+        else what < 3:
+            len := pick(seed)
+            s.at = realloc(s.at as void*, len as u64) as u8*
+            kept := len < s.len ? len : s.len
+            faults += wrong(s.at, kept, s.mark) + crooked(s.at)
+            fill(s.at, kept, len, s.mark)
+            s.len = len
+        else what == 3 and share:
+            g := (next(seed) % SHARED) as int
+            sync.Lock(gate)
+            other := shared.Get(g)
+            shared.Set(g, s)
+            sync.Unlock(gate)
+            s = other
+        else:
+            faults += wrong(s.at, s.len, s.mark)
+            free(s.at as void*)
+            s = Slot {}
+        end
+        slots.Set(k, s)
+        if step % 5000 == 4999:
+            each t in slots: faults += wrong(t.at, t.len, t.mark) end
+        end
+    end
+    each t in slots:
+        faults += wrong(t.at, t.len, t.mark)
+        free(t.at as void*)
+    end
+    slots.Free()
+    ret faults
+end
+
+func worker(id: int):
+    n := churn(0x9E3779B97F4A7C15 as u64 + (id as u64) * 7919, 12000, true)
+    sync.Lock(gate)
+    bad += n
+    sync.Unlock(gate)
+end
+
+func first(): worker(1) end
+
+func second(): worker(2) end
+
+func third(): worker(3) end
+
+func edges(): int:
+    mut faults := 0
+    mut held := Vector {} as Vector<Slot>
+    mut len := 0 as i64
+    until len < 300000:
+        repeat 3 in round:
+            p := (round == 1 ? calloc(len as u64, 1) : malloc(len as u64)) as u8*
+            if p == null or crooked(p) != 0: faults++ end
+            if round == 1: faults += dirty(p, len) end
+            fill(p, 0, len, round + 5)
+            held.Push(Slot { at = p, len = len, mark = round + 5 })
+        end
+        len += len < 2100 ? 1 : len / 9
+    end
+    each s in held: faults += wrong(s.at, s.len, s.mark) end
+    repeat held.Len() in i:
+        if i % 2 == 0: free(held.Get(i).at as void*) end
+    end
+    repeat held.Len() in i:
+        s := held.Get(i)
+        if i % 2 == 0:
+            p := calloc(s.len as u64, 1) as u8*
+            faults += dirty(p, s.len)
+            fill(p, 0, s.len, 77)
+            held.Set(i, Slot { at = p, len = s.len, mark = 77 })
+        end
+    end
+    each s in held:
+        faults += wrong(s.at, s.len, s.mark)
+        free(s.at as void*)
+    end
+    held.Free()
+    ret faults
+end
+
+func trimmed(): int:
+    mut faults := 0
+    mut held := Vector {} as Vector<Slot>
+    repeat 400 in i:
+        len := (i * 677 + 4000) as i64
+        p := malloc(len as u64) as u8*
+        fill(p, 0, len, i)
+        held.Push(Slot { at = p, len = len, mark = i })
+    end
+    repeat held.Len() in i:
+        if i % 3 != 0: free(held.Get(i).at as void*) end
+    end
+    got := malloc_trim(0)
+    if got != 0 and got != 1: faults++ end
+    repeat held.Len() in i:
+        s := held.Get(i)
+        if i % 3 != 0:
+            p := calloc(1, s.len as u64) as u8*
+            faults += dirty(p, s.len)
+            fill(p, 0, s.len, i)
+            held.Set(i, Slot { at = p, len = s.len, mark = i })
+        end
+    end
+    each s in held:
+        faults += wrong(s.at, s.len, s.mark)
+        free(s.at as void*)
+    end
+    held.Free()
+    ret faults
+end
+
+func main:
+    gate = sync.NewMutex()
+    println "edges", edges()
+    println "trim", trimmed()
+    println "one thread", churn(88172645463325252 as u64, 60000, false)
+    repeat SHARED: shared.Push(Slot {}) end
+    kept := malloc(40) as u8*
+    fill(kept, 0, 40, 9)
+    a := spawn(first)
+    b := spawn(second)
+    c := spawn(third)
+    worker(4)
+    join(a)
+    join(b)
+    join(c)
+    each s in shared:
+        bad += wrong(s.at, s.len, s.mark)
+        free(s.at as void*)
+    end
+    shared.Free()
+    bad += wrong(kept, 40, 9)
+    free(kept as void*)
+    println "threads", bad
+    println "after threads", churn(1234567 as u64, 20000, false)
+    println "trim after threads", trimmed()
+    sync.Destroy(gate)
+end

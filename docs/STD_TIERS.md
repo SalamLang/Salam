@@ -82,7 +82,6 @@ grep -rlE "^import net.tcp( |$|\.)" tests/en | wc -l
 | `debug`       | stable         | 4 test programs, page, in the tree since 2026-08-06                          |
 | `decimal`     | experimental   | 2 test programs import it                                                    |
 | `dependency`  | experimental   | added 2026-11-05                                                             |
-| `dom`         | stable         | 45 test programs, page, in the tree since 2026-07-27                         |
 | `encoding`    | per subpackage | see the subpackage table below                                               |
 | `env`         | stable         | 26 test programs, page, in the tree since 2026-08-06                         |
 | `error`       | experimental   | 2 test programs import it                                                    |
@@ -130,6 +129,7 @@ grep -rlE "^import net.tcp( |$|\.)" tests/en | wc -l
 | `sshd`        | experimental   | security-sensitive, not reviewed; added 2026-11-14                           |
 | `ssl`         | experimental   | security-sensitive, not reviewed                                             |
 | `stats`       | experimental   | 1 test program import it                                                     |
+| `store`       | experimental   | added 2027-01-01                                                             |
 | `str`         | stable         | 374 test programs, page, in the tree since 2026-06-26                        |
 | `sync`        | stable         | 116 test programs, page, in the tree since 2026-06-26                        |
 | `telegram`    | stable         | 11 test programs, page, in the tree since 2026-08-06                         |

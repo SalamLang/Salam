@@ -1,0 +1,442 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package docx
+
+import archive
+import bidi
+import compress
+import conv
+import encoding.xml
+import mem
+import str
+
+const _W_ATTR := `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"`
+const _DECL := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
+const _REL_TYPES := "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+const _CT_MAIN := "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+const _CT_STYLES := "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"
+
+func _rtl_for(d &: Document, value: str): bool:
+    if d.direction == bidi.DirRTL: ret true end
+    if d.direction == bidi.DirLTR: ret false end
+    ret _first_strong(value) == 1
+end
+
+func _insert_block(d &: Document, block: int):
+    p := d._parts.Ref(d._main)
+    body := _body(d)
+    mut section := -1
+    mut i := xml.ChildCount(p.dom, body) - 1
+    until section < 0 and i >= 0:
+        child := xml.ChildAt(p.dom, body, i)
+        if _is_w(p.dom, child, "sectPr", d._prefix): section = child end
+        if xml.IsElement(p.dom, child): break end
+        i--
+    end
+    if section >= 0:
+        xml.InsertBefore(p.dom, body, block, section)
+    else:
+        xml.Append(p.dom, body, block)
+    end
+    p.dirty = true
+end
+
+func _last_block_is_table(d &: Document): bool:
+    p := d._parts.Ref(d._main)
+    mut ids := _element_ids(p.dom, _body(d))
+    defer ids.Free()
+    mut i := ids.Len() - 1
+    until i >= 0:
+        if not _is_w(p.dom, ids.Get(i), "sectPr", d._prefix):
+            ret _is_w(p.dom, ids.Get(i), "tbl", d._prefix)
+        end
+        i--
+    end
+    ret false
+end
+
+func _new_paragraph(d &: Document): int:
+    made := _new(d, d._main, "p")
+    _insert_block(d, made)
+    ret made
+end
+
+func _is_paragraph(d &: Document, paragraph: int): bool:
+    if d._main < 0: ret false end
+    p := d._parts.Ref(d._main)
+    if not xml.Exists(p.dom, paragraph): ret false end
+    ret _is_w(p.dom, paragraph, "p", d._prefix)
+end
+
+func _make_rtl(d &: Document, paragraph: int):
+    ppr := _properties(d, d._main, paragraph, "pPr")
+    p := d._parts.Ref(d._main)
+    if _child(p.dom, ppr, "bidi", d._prefix) >= 0: ret end
+    made := _new(d, d._main, "bidi")
+    _insert_ordered(d, d._main, ppr, made, [
+        "adjustRightInd", "snapToGrid", "spacing", "ind", "contextualSpacing", "mirrorIndents",
+        "suppressOverlap", "jc", "textDirection", "textAlignment", "textboxTightWrap",
+        "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr", "pPrChange"
+    ])
+end
+
+func _paragraph_rtl(d &: Document, paragraph: int): bool:
+    p := d._parts.Ref(d._main)
+    ppr := _child(p.dom, paragraph, "pPr", d._prefix)
+    if ppr < 0: ret false end
+    ret _on(p.dom, _child(p.dom, ppr, "bidi", d._prefix))
+end
+
+func _add_text(d &: Document, paragraph: int, value: str, style: TextStyle):
+    clean := _clean(value)
+    defer mem.Free(clean as void*)
+    p := d._parts.Ref(d._main)
+    before := _plain(p.dom, paragraph, d._prefix)
+    if _first_strong(before) < 0 and _rtl_for(d, clean): _make_rtl(d, paragraph) end
+    mem.Free(before as void*)
+    if clean.Len() == 0: ret end
+    base := _paragraph_rtl(d, paragraph)
+    mut spans := _spans(clean, base)
+    defer spans.Free()
+    repeat spans.Len() in k:
+        span := spans.Get(k)
+        run := _append(d, d._main, paragraph, "r")
+        rpr := _append(d, d._main, run, "rPr")
+        if style.font != "":
+            fonts := _append(d, d._main, rpr, "rFonts")
+            _set_w(d, d._main, fonts, "ascii", style.font)
+            _set_w(d, d._main, fonts, "hAnsi", style.font)
+            _set_w(d, d._main, fonts, "cs", style.font)
+        end
+        if style.bold:
+            _append(d, d._main, rpr, "b")
+            _append(d, d._main, rpr, "bCs")
+        end
+        if style.italic:
+            _append(d, d._main, rpr, "i")
+            _append(d, d._main, rpr, "iCs")
+        end
+        if style.size > 0:
+            half := conv.FormatInt((style.size * 2) as i64)
+            _append_val(d, d._main, rpr, "sz", half)
+            _append_val(d, d._main, rpr, "szCs", half)
+            mem.Free(half as void*)
+        end
+        if span.rtl: _append(d, d._main, rpr, "rtl") end
+        mut ids := _element_ids(p.dom, rpr)
+        if ids.Len() == 0: xml.RemoveChild(p.dom, run, rpr) end
+        ids.Free()
+        piece := str.Substr(clean, span.start, span.size)
+        _fill_run(d, d._main, run, piece)
+        mem.Free(piece as void*)
+    end
+end
+
+func _styles_part(d &: Document): int throw:
+    mut found := try _related(d, d._main, "/styles")
+    defer found.Free()
+    if found.Len() > 0:
+        try _parse_part(d, found.Get(0))
+        ret found.Get(0)
+    end
+    folder := _dir_of(d._parts.Get(d._main).name)
+    name := folder + "styles.xml"
+    mem.Free(folder as void*)
+    defer mem.Free(name as void*)
+    mut at := _find_part(d, name)
+    if at < 0:
+        content := _DECL + "<w:styles " + _W_ATTR + "/>"
+        at = _add_part(d, name, content)
+    end
+    try _parse_part(d, at)
+    rooted := "/" + name
+    defer mem.Free(rooted as void*)
+    _id := try _relate(d, _REL_TYPES + "styles", rooted)
+    try _content_type(d, "Override", rooted, _CT_STYLES)
+    d._styles = at
+    ret at
+end
+
+func _heading_style(d &: Document, level: int): str throw:
+    at := try _styles_part(d)
+    p := d._parts.Ref(at)
+    root := xml.Root(p.dom)
+    prefix := d._prefix
+    mut used := false
+    digit := conv.FormatInt(level as i64)
+    defer mem.Free(digit as void*)
+    mut wanted := "Heading" + digit
+    mut normal := false
+    repeat xml.ChildCount(p.dom, root) in i:
+        style := xml.ChildAt(p.dom, root, i)
+        if not _is_w(p.dom, style, "style", prefix): continue end
+        id := _attr(p.dom, style, "styleId")
+        if id == "Normal": normal = true end
+        if id == wanted: used = true end
+        if _attr(p.dom, style, "type") != "paragraph": continue end
+        name := _child(p.dom, style, "name", prefix)
+        if _heading_of_name(_attr(p.dom, name, "val")) == level: ret _keep(d, id) end
+    end
+    if used: wanted += "Salam" end
+    id := _keep(d, wanted)
+    style := _append(d, at, root, "style")
+    _set_w(d, at, style, "type", "paragraph")
+    _set_w(d, at, style, "styleId", id)
+    label := "heading " + digit
+    _append_val(d, at, style, "name", label)
+    mem.Free(label as void*)
+    if normal:
+        _append_val(d, at, style, "basedOn", "Normal")
+        _append_val(d, at, style, "next", "Normal")
+    end
+    _append(d, at, style, "qFormat")
+    ppr := _append(d, at, style, "pPr")
+    _append(d, at, ppr, "keepNext")
+    spacing := _append(d, at, ppr, "spacing")
+    _set_w(d, at, spacing, "before", "240")
+    _set_w(d, at, spacing, "after", "120")
+    outline := conv.FormatInt((level - 1) as i64)
+    _append_val(d, at, ppr, "outlineLvl", outline)
+    mem.Free(outline as void*)
+    rpr := _append(d, at, style, "rPr")
+    _append(d, at, rpr, "b")
+    _append(d, at, rpr, "bCs")
+    size := level == 1 ? "32" : level == 2 ? "28" : level == 3 ? "26" : "24"
+    _append_val(d, at, rpr, "sz", size)
+    _append_val(d, at, rpr, "szCs", size)
+    part := d._parts.Ref(at)
+    part.dirty = true
+    ret id
+end
+
+func _plain_element(d &: Document, part: int, parent: int, name: str): int:
+    p := d._parts.Ref(part)
+    made := xml.CreateElement(p.dom, _keep(d, name))
+    xml.Append(p.dom, parent, made)
+    ret made
+end
+
+func _sibling_name(d &: Document, part: int, root: int, local: str): str:
+    p := d._parts.Ref(part)
+    prefix := xml.Prefix(p.dom, root)
+    if prefix == "": ret _keep(d, local) end
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, prefix)
+    str.BufAppend(sb, ":")
+    str.BufAppend(sb, local)
+    ret _own(d, str.BufStr(sb))
+end
+
+func _content_type(d &: Document, kind: str, name: str, mime: str) throw:
+    at := _find_part(d, _CONTENT_TYPES)
+    if at < 0:
+        throw _fail(ErrorKind.Syntax, "docx.corrupt", "the content types part is missing")
+    end
+    try _parse_part(d, at)
+    p := d._parts.Ref(at)
+    root := xml.Root(p.dom)
+    key := kind == "Default" ? "Extension" : "PartName"
+    repeat xml.ChildCount(p.dom, root) in i:
+        node := xml.ChildAt(p.dom, root, i)
+        if xml.LocalName(p.dom, node) == kind and str.EqualFold(_attr(p.dom, node, key), name): ret end
+    end
+    made := _plain_element(d, at, root, _sibling_name(d, at, root, kind))
+    _set(d, at, made, key, name)
+    _set(d, at, made, "ContentType", mime)
+    part := d._parts.Ref(at)
+    part.dirty = true
+end
+
+func _relate(d &: Document, kind: str, target: str): str throw:
+    rels_name := _rels_name(d._parts.Get(d._main).name)
+    defer mem.Free(rels_name as void*)
+    mut at := _find_part(d, rels_name)
+    if at < 0:
+        content := _DECL +
+            `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>`
+        at = _add_part(d, rels_name, content)
+    end
+    try _parse_part(d, at)
+    p := d._parts.Ref(at)
+    root := xml.Root(p.dom)
+    mut number := xml.ChildCount(p.dom, root) + 1
+    mut id := ""
+    until id == "":
+        digits := conv.FormatInt(number as i64)
+        candidate := "rId" + digits
+        mem.Free(digits as void*)
+        mut taken := false
+        repeat xml.ChildCount(p.dom, root) in i:
+            if _attr(p.dom, xml.ChildAt(p.dom, root, i), "Id") == candidate: taken = true end
+        end
+        if not taken:
+            id = _keep(d, candidate)
+        end
+        mem.Free(candidate as void*)
+        number++
+    end
+    made := _plain_element(d, at, root, _sibling_name(d, at, root, "Relationship"))
+    _set(d, at, made, "Id", id)
+    _set(d, at, made, "Type", kind)
+    _set(d, at, made, "Target", target)
+    part := d._parts.Ref(at)
+    part.dirty = true
+    ret id
+end
+
+func _new_into(d &: Document) throw:
+    types := _DECL +
+        `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+        `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+        `<Default Extension="xml" ContentType="application/xml"/>` +
+        `<Override PartName="/word/document.xml" ContentType="` + _CT_MAIN + `"/>` +
+        `<Override PartName="/word/styles.xml" ContentType="` + _CT_STYLES + `"/></Types>`
+    root_rels := _DECL +
+        `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+        `<Relationship Id="rId1" Type="` + _REL_TYPES + `officeDocument" Target="word/document.xml"/>` +
+        `</Relationships>`
+    doc_rels := _DECL +
+        `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+        `<Relationship Id="rId1" Type="` + _REL_TYPES + `styles" Target="styles.xml"/></Relationships>`
+    body := _DECL + "<w:document " + _W_ATTR +
+        `><w:body><w:sectPr><w:pgSz w:w="11906" w:h="16838"/>` +
+        `<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/>` +
+        `</w:sectPr></w:body></w:document>`
+    styles := _DECL + "<w:styles " + _W_ATTR +
+        `><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Arial"/>` +
+        `<w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="en-US" w:bidi="fa-IR"/></w:rPr></w:rPrDefault>` +
+        `<w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="259" w:lineRule="auto"/></w:pPr></w:pPrDefault>` +
+        `</w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal">` +
+        `<w:name w:val="Normal"/><w:qFormat/></w:style></w:styles>`
+    _a := _add_part(d, _CONTENT_TYPES, types)
+    _b := _add_part(d, "_rels/.rels", root_rels)
+    _c := _add_part(d, "word/document.xml", body)
+    _e := _add_part(d, "word/_rels/document.xml.rels", doc_rels)
+    _f := _add_part(d, "word/styles.xml", styles)
+    try _load(d, Limits {})
+end
+
+@en "New"
+@fa "ساخت"
+pub func New(): Document:
+    mut d := Document {}
+    try:
+        _new_into(d)
+    catch _e:
+        Free(d)
+    end
+    ret d
+end
+
+@en "AddParagraph"
+@fa "افزودن بند"
+pub func AddParagraph(d &: Document, value: str): int:
+    if d._main < 0: ret -1 end
+    made := _new_paragraph(d)
+    _add_text(d, made, value, TextStyle {})
+    ret made
+end
+
+@en "AddRun"
+@fa "افزودن تکه"
+pub func AddRun(d &: Document, paragraph: int, value: str, style: TextStyle): bool:
+    if not _is_paragraph(d, paragraph): ret false end
+    _add_text(d, paragraph, value, style)
+    p := d._parts.Ref(d._main)
+    p.dirty = true
+    ret true
+end
+
+@en "AddHeading"
+@fa "افزودن سرتیتر"
+pub func AddHeading(d &: Document, value: str, level: int): int:
+    if d._main < 0: ret -1 end
+    depth := level < 1 ? 1 : level > 9 ? 9 : level
+    mut id := ""
+    try:
+        id = try _heading_style(d, depth)
+    catch _e:
+        id = ""
+    end
+    made := _new_paragraph(d)
+    if id != "":
+        ppr := _properties(d, d._main, made, "pPr")
+        _append_val(d, d._main, ppr, "pStyle", id)
+    end
+    _add_text(d, made, value, TextStyle {})
+    ret made
+end
+
+@en "AddPageBreak"
+@fa "افزودن شکست‌صفحه"
+pub func AddPageBreak(d &: Document):
+    if d._main < 0: ret end
+    made := _new_paragraph(d)
+    run := _append(d, d._main, made, "r")
+    stop := _append(d, d._main, run, "br")
+    _set_w(d, d._main, stop, "type", "page")
+end
+
+@en "AddTable"
+@fa "افزودن جدول"
+pub func AddTable(d &: Document, rows: Vector<Row>):
+    if d._main < 0: ret end
+    mut columns := 0
+    mut sample := ""
+    repeat rows.Len() in i:
+        cells := rows.Get(i).cells
+        if cells.Len() > columns: columns = cells.Len() end
+        repeat cells.Len() in k:
+            if sample == "" and _first_strong(cells.Get(k)) >= 0: sample = cells.Get(k) end
+        end
+    end
+    if columns == 0: ret end
+    if _last_block_is_table(d): _gap := _new_paragraph(d) end
+    table := _new(d, d._main, "tbl")
+    _insert_block(d, table)
+    props := _append(d, d._main, table, "tblPr")
+    if _rtl_for(d, sample): _append(d, d._main, props, "bidiVisual") end
+    width := _append(d, d._main, props, "tblW")
+    _set_w(d, d._main, width, "w", "0")
+    _set_w(d, d._main, width, "type", "auto")
+    borders := _append(d, d._main, props, "tblBorders")
+    sides := ["top", "left", "bottom", "right", "insideH", "insideV"]
+    repeat len(sides) in i:
+        side := _append_val(d, d._main, borders, sides[i], "single")
+        _set_w(d, d._main, side, "sz", "4")
+        _set_w(d, d._main, side, "space", "0")
+        _set_w(d, d._main, side, "color", "auto")
+    end
+    share := conv.FormatInt((9026 / columns) as i64)
+    defer mem.Free(share as void*)
+    grid := _append(d, d._main, table, "tblGrid")
+    repeat columns:
+        column := _append(d, d._main, grid, "gridCol")
+        _set_w(d, d._main, column, "w", share)
+    end
+    repeat rows.Len() in i:
+        cells := rows.Get(i).cells
+        line := _append(d, d._main, table, "tr")
+        repeat columns in k:
+            cell := _append(d, d._main, line, "tc")
+            cell_props := _append(d, d._main, cell, "tcPr")
+            cell_width := _append(d, d._main, cell_props, "tcW")
+            _set_w(d, d._main, cell_width, "w", share)
+            _set_w(d, d._main, cell_width, "type", "dxa")
+            paragraph := _append(d, d._main, cell, "p")
+            if k < cells.Len(): _add_text(d, paragraph, cells.Get(k), TextStyle {}) end
+        end
+    end
+end

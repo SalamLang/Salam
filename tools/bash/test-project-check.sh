@@ -987,3 +987,43 @@ if whole components/loose.salam; then
 else
     broken "error in the checked file" part components/loose.salam 'components/loose.salam:'
 fi
+
+mixed="$work/mixed"
+mkdir -p "$mixed/components"
+if [ "$lang" = fa ]; then
+    cat >"$mixed/main.salam" <<'SRC'
+// زبان: فارسی
+صفحه:
+    نشان:
+        متن = "آ"
+    پایان
+پایان
+SRC
+    cat >"$mixed/components/badge.salam" <<'SRC'
+// زبان: فارسی
+همگانی بخش نشان(متن):
+    paragraph:
+        محتوا = متن
+        رنگگ = "red"
+    پایان
+پایان
+SRC
+    broken "names of two languages beside another error" mixed components/badge.salam 'خطا۳۰۱' 'خطا۱۱۲'
+else
+    cat >"$mixed/main.salam" <<'SRC'
+page:
+    Badge:
+        label = "a"
+    end
+end
+SRC
+    cat >"$mixed/components/badge.salam" <<'SRC'
+pub component Badge(label):
+    پاراگراف:
+        content = label
+        colr = "red"
+    end
+end
+SRC
+    broken "names of two languages beside another error" mixed components/badge.salam E301 E112
+fi

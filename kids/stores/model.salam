@@ -1,0 +1,366 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+pub mut blocks: Block[MAX_BLOCKS]
+
+pub mut blockCount := 0
+
+pub mut startId := -1
+
+pub mut endId := -1
+
+pub mut vars: Var[MAX_VARS]
+
+pub mut varCount := 0
+
+pub mut mode := MODE_TALK
+
+pub boxNames := Vector {} as Vector<str>
+
+pub struct Block:
+    pub kind: int = -1
+    pub used: bool = false
+    pub next: int = -1
+    pub child: int = -1
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub textA: str = ""
+    pub textB: str = ""
+    pub numA: f64 = 0.0
+    pub op: int = OP_EQ
+    pub span: f64 = 0.0
+end
+
+pub struct Var:
+    pub used: bool = false
+    pub name: str = ""
+    pub isNum: bool = false
+    pub numVal: f64 = 0.0
+    pub strVal: str = ""
+end
+
+func rememberBoxName(name: str):
+    if name == "" or hasName(boxNames, name): ret end
+    boxNames.Push(name)
+end
+
+func scanNamesInList(headId: int):
+    mut cur := headId
+    until cur != -1:
+        k := blocks[cur].kind
+        if k == KIND_MAKE_BOX or k == KIND_ADD_TO_BOX or k == KIND_SUBTRACT_FROM_BOX:
+            rememberBoxName(blocks[cur].textA)
+        else k == KIND_ASK:
+            rememberBoxName(blocks[cur].textB)
+        end
+        if isContainer(k):
+            scanNamesInList(blocks[cur].child)
+        end
+        cur = blocks[cur].next
+    end
+end
+
+func freeSlot(): int:
+    repeat blockCount in i:
+        if not blocks[i].used: ret i end
+    end
+    if blockCount >= MAX_BLOCKS: ret -1 end
+    blockCount++
+    ret blockCount - 1
+end
+
+func releaseChain(headId: int):
+    mut cur := headId
+    until cur != -1:
+        nxt := blocks[cur].next
+        releaseChain(blocks[cur].child)
+        blocks[cur] = Block {}
+        cur = nxt
+    end
+end
+
+func unlink(id: int):
+    repeat blockCount in i:
+        if blocks[i].used:
+            if blocks[i].next == id: blocks[i].next = blocks[id].next end
+            if blocks[i].child == id: blocks[i].child = blocks[id].next end
+        end
+    end
+    blocks[id].next = -1
+end
+
+func link(id: int, owner: int, inside: bool):
+    if inside:
+        blocks[id].next = blocks[owner].child
+        blocks[owner].child = id
+    else:
+        blocks[id].next = blocks[owner].next
+        blocks[owner].next = id
+    end
+end
+
+pub func hasName(names: Vector<str>, name: str): bool:
+    each n in names:
+        if n == name: ret true end
+    end
+    ret false
+end
+
+pub func isContainer(kind: int): bool:
+    ret kind == KIND_IF or kind == KIND_REPEAT_N or kind == KIND_REPEAT_UNTIL
+end
+
+pub func resetProgram:
+    mut i := 0
+    until i < MAX_BLOCKS:
+        blocks[i] = Block {}
+        i++
+    end
+    mut j := 0
+    until j < MAX_VARS:
+        vars[j] = Var {}
+        j++
+    end
+    blockCount = 0
+    varCount = 0
+    startId = newBlock(KIND_START)
+    endId = newBlock(KIND_END)
+    blocks[startId].next = endId
+end
+
+pub func newBlock(kind: int): int:
+    id := freeSlot()
+    if id == -1: ret -1 end
+    blocks[id] = Block { kind = kind, used = true }
+    applyDefaults(id)
+    ret id
+end
+
+pub func applyDefaults(id: int):
+    kind := blocks[id].kind
+    if kind == KIND_SAY:
+        blocks[id].textA = DEFAULT_SAY
+    else kind == KIND_ASK:
+        blocks[id].textA = DEFAULT_ASK
+        blocks[id].textB = DEFAULT_BOX
+    else kind == KIND_MAKE_BOX or kind == KIND_IF or kind == KIND_REPEAT_UNTIL:
+        blocks[id].textA = DEFAULT_BOX
+        blocks[id].textB = DEFAULT_VALUE
+    else kind == KIND_ADD_TO_BOX or kind == KIND_SUBTRACT_FROM_BOX:
+        blocks[id].textA = DEFAULT_BOX
+        blocks[id].textB = DEFAULT_AMOUNT
+    else kind == KIND_REPEAT_N:
+        blocks[id].numA = 3.0
+    else kind == KIND_MOVE:
+        blocks[id].numA = 50.0
+    else kind == KIND_TURN:
+        blocks[id].numA = 90.0
+    end
+end
+
+pub func insertBlock(id: int, owner: int, inside: bool): link(id, owner, inside) end
+
+pub func moveBlock(id: int, owner: int, inside: bool):
+    unlink(id)
+    link(id, owner, inside)
+end
+
+pub func removeBlock(id: int):
+    unlink(id)
+    releaseChain(id)
+end
+
+pub func lastBlock(): int:
+    mut cur := startId
+    until blocks[cur].next != endId:
+        cur = blocks[cur].next
+    end
+    ret cur
+end
+
+pub func isInside(id: int, rootId: int): bool:
+    if id == rootId: ret true end
+    mut cur := blocks[rootId].child
+    until cur != -1:
+        if isInside(id, cur): ret true end
+        cur = blocks[cur].next
+    end
+    ret false
+end
+
+pub func hasEmptySlot(headId: int): bool:
+    mut cur := headId
+    until cur != -1:
+        if isContainer(blocks[cur].kind):
+            if blocks[cur].child == -1 or hasEmptySlot(blocks[cur].child): ret true end
+        end
+        cur = blocks[cur].next
+    end
+    ret false
+end
+
+pub func findVar(name: str): int:
+    mut i := 0
+    until i < varCount:
+        if vars[i].used and vars[i].name == name: ret i end
+        i++
+    end
+    ret -1
+end
+
+pub func ensureVar(name: str): int:
+    id := findVar(name)
+    if id >= 0: ret id end
+    if varCount >= MAX_VARS: ret MAX_VARS - 1 end
+    id2 := varCount
+    varCount++
+    vars[id2] = Var {}
+    vars[id2].used = true
+    vars[id2].name = name
+    ret id2
+end
+
+pub func rescanBoxNames():
+    boxNames.Clear()
+    scanNamesInList(startId)
+end
+
+pub func setVarText(name: str, raw: str):
+    id := ensureVar(name)
+    n := parseNumber(raw)
+    if isNumeric(raw):
+        vars[id].isNum = true
+        vars[id].numVal = n
+    else:
+        vars[id].isNum = false
+        vars[id].strVal = raw
+    end
+end
+
+pub func addToVar(name: str, amount: str):
+    existed := findVar(name) >= 0
+    id := ensureVar(name)
+    amountIsNum := isNumeric(amount)
+    mut canAddNumeric := amountIsNum
+    if existed and not vars[id].isNum: canAddNumeric = false end
+    if canAddNumeric:
+        vars[id].isNum = true
+        vars[id].numVal = vars[id].numVal + parseNumber(amount)
+    else:
+        mut cur := ""
+        if existed: cur = varDisplay(id) end
+        vars[id].isNum = false
+        vars[id].strVal = cur.Concat(amount)
+    end
+end
+
+pub func subtractFromVar(name: str, amount: str):
+    id := ensureVar(name)
+    mut base := 0.0
+    if vars[id].isNum: base = vars[id].numVal
+    else:
+        base = parseNumber(varDisplay(id))
+    end
+    vars[id].isNum = true
+    vars[id].numVal = base - parseNumber(amount)
+end
+
+pub func boxValue(name: str): str:
+    id := findVar(name)
+    if id < 0: ret "-" end
+    ret varDisplay(id)
+end
+
+pub func varDisplay(id: int): str:
+    if id < 0: ret "" end
+    if vars[id].isNum: ret formatNumber(vars[id].numVal) end
+    ret vars[id].strVal
+end
+
+pub func isDigitChar(c: str): bool:
+    ret c == "0" or c == "1" or c == "2" or c == "3" or c == "4" or c == "5" or c == "6" or
+        c == "7" or c == "8" or c == "9"
+end
+
+pub func isNumeric(s: str): bool:
+    n := str.Len(s)
+    if n == 0: ret false end
+    mut i := 0
+    mut sawDigit := false
+    mut sawDot := false
+    until i < n:
+        c := str.Substr(s, i, 1)
+        if c == "-" and i == 0:
+            i++
+        else c == ".":
+            if sawDot: ret false end
+            sawDot = true
+            i++
+        else isDigitChar(c):
+            sawDigit = true
+            i++
+        else:
+            ret false
+        end
+    end
+    ret sawDigit
+end
+
+pub func parseNumber(s: str): f64:
+    if isNumeric(s): ret str.ToFloat(s) end
+    ret 0.0
+end
+
+pub func formatInt(n: i64): str:
+    if n == 0: ret "0" end
+    mut neg := false
+    mut v := n
+    if v < 0:
+        neg = true
+        v = -v
+    end
+    mut digits := ""
+    until v != 0:
+        d := v % 10
+        digits = DIGITS[d as int].Concat(digits)
+        v /= 10
+    end
+    if neg: ret "-".Concat(digits) end
+    ret digits
+end
+
+pub func formatFloat2(n: f64): str:
+    mut neg := false
+    mut v := n
+    if v < 0.0:
+        neg = true
+        v = -v
+    end
+    scaled := ((v * 100.0) + 0.5) as i64
+    whole := scaled / 100
+    frac := scaled % 100
+    mut out := formatInt(whole)
+    if frac != 0:
+        mut fracStr := formatInt(frac)
+        if frac < 10: fracStr = "0".Concat(fracStr) end
+        if frac % 10 == 0: fracStr = fracStr.Substr(0, 1) end
+        out = out.Concat(".").Concat(fracStr)
+    end
+    if neg: ret "-".Concat(out) end
+    ret out
+end
+
+pub func formatNumber(n: f64): str:
+    if n == (n as int) as f64: ret formatInt(n as i64) end
+    ret formatFloat2(n)
+end

@@ -203,8 +203,10 @@ for size]`. An earlier image that cannot be used (bad data, a remote URL, a
 cannot be used]`.
 - Remote `http(s)` URLs are not fetched.
 - Nothing is dropped silently: in the newest turn, a model that takes no images,
-  bad data or a URL is a 400 that says so, as is a PDF or an audio or file part
-  anywhere in the request.
+  bad data, a URL, a PDF or an audio or file part is a 400 that says so. In an
+  earlier turn the same part is replaced by a note, `[an earlier attachment was
+left out because it cannot be used]`, so one such part does not block the rest
+  of the conversation.
 - The proxy in front of `/chat/completions` and `/v1/messages` needs a body
   limit of 20 MB (`client_max_body_size 20m` in nginx).
 

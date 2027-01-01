@@ -2881,9 +2881,9 @@ key (see below), and with it each component instance keeps its variables when
 rows are inserted, removed or reordered. Writes it cannot see (inside another
 package, through a pointer or a second name for a Vector) need
 `ui.Invalidate()`; `ui.ScopeRuns()` counts re-runs for tests. A handler
-that needs its event takes `(e: ui.Event)` (`e.key`, `e.value`, `e.checked`,
-`e.local_x`, `e.Prevent()`, `e.Stop()`), the same on web and native. Facts of an
-element are state too, both ways: `focused = editing`, `in view = seen`, and
+that needs its event takes `(e: ui.Event)` (`e.key`, `e.code` for
+shortcuts, `e.ctrl`, `e.shift`, `e.value`, `e.checked`, `e.text`, `e.local_x`,
+`e.Prevent()`, `e.Stop()`), the same on web and native. Facts of an element are state too, both ways: `focused = editing`, `in view = seen`, and
 `paused = stopped` on `video`/`audio` (a condition such as `focused = cur == i`
 goes one way); events `view enter`/`view leave`. Numbers too: `scroll top`/`scroll
 start` (box or `page:`), `selection start`/`selection end` (bytes, text field),

@@ -71,6 +71,7 @@ struct _Scope:
     pub bstart: int = 0
     pub comp: int = -1
     pub slot: int = -1
+    pub hooks: int = -1
     pub fresh: bool = false
     pub taken: bool = false
     pub alive: bool = false
@@ -162,6 +163,7 @@ func _sc_new(): int:
         s.fresh = false
         s.comp = -1
         s.slot = -1
+        s.hooks = -1
         s.count = 0
         s.pre = 0
         s.pos_gen = 0
@@ -206,7 +208,11 @@ func _sc_release(id: int):
         _sc_release(k)
     end
     mut s := _sc.Ref(id)
-    if s.slot >= 0 and s.comp >= 0:
+    if s.hooks >= 0:
+        _hk_scope_gone(s.hooks)
+        s.hooks = -1
+    end
+    if s.slot >= 0 and s.comp >= 0 and not _hk_keep_slot(s.comp, s.slot):
         _sc_slot_free_c.Push(s.comp)
         _sc_slot_free_s.Push(s.slot)
     end
@@ -250,6 +256,7 @@ func _sc_release_all():
 end
 
 func _sc_reset():
+    _hk_reset()
     _sc_release_all()
     _sc_on = false
     _sc_words = 0
@@ -339,6 +346,8 @@ func _sc_open(site: int, key: str, fn: func (Builder)):
         sc.comp = o.comp
         sc.slot = o.slot
         o.slot = -1
+        sc.hooks = o.hooks
+        o.hooks = -1
     end
     if parent >= 0:
         mut ps := _sc.Ref(parent)
@@ -584,6 +593,80 @@ func _sc_drop_typed_value(o: int, n: int):
     _sfree(nv)
 end
 
+func _sc_same_own(a: _Node, b: _Node): bool:
+    ret _sc_same_list(a.names, b.names) and _sc_same_list(
+        a.values, b.values
+    ) and a.smask == b.smask and _sc_same_ints(
+        a.pst, b.pst
+    ) and _sc_same_ints(
+        a.pid, b.pid
+    ) and _sc_same_ints(a.dst, b.dst) and _sc_same_ints(
+        a.dprop, b.dprop
+    ) and _sc_same_dvals(a, b)
+end
+
+func _sc_swap_own(a &: _Node, b &: _Node):
+    names := a.names
+    a.names = b.names
+    b.names = names
+    values := a.values
+    a.values = b.values
+    b.values = values
+    pst := a.pst
+    a.pst = b.pst
+    b.pst = pst
+    pid := a.pid
+    a.pid = b.pid
+    b.pid = pid
+    dst := a.dst
+    a.dst = b.dst
+    b.dst = dst
+    dprop := a.dprop
+    a.dprop = b.dprop
+    b.dprop = dprop
+    dval := a.dval
+    a.dval = b.dval
+    b.dval = dval
+    smask := a.smask
+    a.smask = b.smask
+    b.smask = smask
+end
+
+func _sc_free_own(cur_node &: _Node):
+    each s in cur_node.names:
+        _sfree(s)
+    end
+    each s in cur_node.values:
+        _sfree(s)
+    end
+    cur_node.names.Free()
+    cur_node.values.Free()
+    cur_node.pst.Free()
+    cur_node.pid.Free()
+    cur_node.dst.Free()
+    cur_node.dprop.Free()
+    cur_node.dval.Free()
+end
+
+func _sc_page_words(d: _Dom): i64:
+    ret _hstr(_hstr(1 as i64, d.lang), d.dir)
+end
+
+func _sc_page_update(held &: _Node, title: i64, words: i64):
+    if _sc_same_own(held, _e.dom.nodes[0]):
+        _sc_swap_own(held, _e.dom.nodes.Ref(0))
+    else:
+        _sc_el_changed.Push(0)
+    end
+    _sc_free_own(held)
+    if title != _hstr(1 as i64, _e.dom.title) and _e.has_win:
+        _e.win.SetTitle(_e.dom.title)
+    end
+    if words != _sc_page_words(_e.dom):
+        _e.dirty_dom = true
+    end
+end
+
 func _sc_patch(o: int, n: int, map &: Vector<int>, nbefore: int):
     map[n - nbefore] = o
     _sc_drop_typed_value(o, n)
@@ -597,40 +680,8 @@ func _sc_patch(o: int, n: int, map &: Vector<int>, nbefore: int):
         b.text = t
         _sc_text_nodes.Push(o)
     end
-    same := _sc_same_list(old_nd.names, new_nd.names) and _sc_same_list(
-        old_nd.values, new_nd.values
-    ) and old_nd.smask == new_nd.smask and _sc_same_ints(
-        old_nd.pst, new_nd.pst
-    ) and _sc_same_ints(
-        old_nd.pid, new_nd.pid
-    ) and _sc_same_ints(old_nd.dst, new_nd.dst) and _sc_same_ints(
-        old_nd.dprop, new_nd.dprop
-    ) and _sc_same_dvals(old_nd, new_nd)
-    if not same:
-        mut a2 := _e.dom.nodes.Ref(o)
-        mut b2 := _e.dom.nodes.Ref(n)
-        tn := a2.names
-        a2.names = b2.names
-        b2.names = tn
-        tv := a2.values
-        a2.values = b2.values
-        b2.values = tv
-        tp := a2.pst
-        a2.pst = b2.pst
-        b2.pst = tp
-        tpi := a2.pid
-        a2.pid = b2.pid
-        b2.pid = tpi
-        td := a2.dst
-        a2.dst = b2.dst
-        b2.dst = td
-        tdp := a2.dprop
-        a2.dprop = b2.dprop
-        b2.dprop = tdp
-        tdv := a2.dval
-        a2.dval = b2.dval
-        b2.dval = tdv
-        a2.smask = b2.smask
+    if not _sc_same_own(old_nd, new_nd):
+        _sc_swap_own(_e.dom.nodes.Ref(o), _e.dom.nodes.Ref(n))
         _sc_el_changed.Push(o)
     end
     repeat old_nd.kids.Len() in i:
@@ -641,20 +692,8 @@ end
 func _sc_free_node(i: int):
     mut cur_node := _e.dom.nodes.Ref(i)
     _sfree(cur_node.text)
-    each s in cur_node.names:
-        _sfree(s)
-    end
-    each s in cur_node.values:
-        _sfree(s)
-    end
-    cur_node.names.Free()
-    cur_node.values.Free()
     cur_node.kids.Free()
-    cur_node.pst.Free()
-    cur_node.pid.Free()
-    cur_node.dst.Free()
-    cur_node.dprop.Free()
-    cur_node.dval.Free()
+    _sc_free_own(cur_node)
 end
 
 func _sc_top_marks(tops: Vector<int>): Vector<bool>:
@@ -1153,6 +1192,13 @@ func _sc_rerun(id: int):
     nbefore := _e.dom.nodes.Len()
     evbefore := _e.dom.ev_node.Len()
     _bd = _e.dom
+    page := d == 0 and _sc[id].parent < 0
+    mut held := _Node {}
+    title := _hstr(1 as i64, _bd.title)
+    words := _sc_page_words(_bd)
+    if page:
+        _sc_swap_own(held, _bd.nodes.Ref(0))
+    end
     _bstack.Clear()
     _bstack.Push(d)
     start := _bd.nodes[d].kids.Len()
@@ -1178,6 +1224,9 @@ func _sc_rerun(id: int):
     _e.dom = _bd
     _bd = _Dom {}
     _bstack.Clear()
+    if page:
+        _sc_page_update(held, title, words)
+    end
     if _sc_skipped and _e.dom.nodes.Len() == nbefore and _e.dom.nodes[d].kids.Len() == start:
         _sc_skipped = false
         mut sk := _sc.Ref(id)

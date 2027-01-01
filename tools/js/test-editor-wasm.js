@@ -25,6 +25,36 @@ function check(name, ok, detail) {
   }
 }
 
+// A generator that is missing there still works, but it makes the first build
+// load and run the whole layoutgen package.
+function generatorsMissing() {
+  const root = path.join(__dirname, "../..");
+  const std = path.join(root, "std/layoutgen");
+  const table = fs.readFileSync(
+    path.join(root, "compiler/sal_layout/layout_gen_direct.salam"),
+    "utf8",
+  );
+  return fs
+    .readdirSync(std)
+    .filter((f) => f.endsWith(".salam"))
+    .flatMap((f) =>
+      [
+        ...fs
+          .readFileSync(path.join(std, f), "utf8")
+          .matchAll(/^pub func (\w+)\(n: Node\): Output:/gm),
+      ].map((m) => m[1]),
+    )
+    .filter(
+      (name) => name !== "design_page" && !table.includes(`(gen, "${name}")`),
+    );
+}
+const missing = generatorsMissing();
+check(
+  "every page generator is built into the playground",
+  missing.length === 0,
+  missing.join(", "),
+);
+
 const cases = [
   {
     name: "a console program runs",
@@ -61,6 +91,14 @@ const cases = [
     src: 'component App:\n    count := 0\n    button:\n        content = "Go"\n        click = (): count++ end\n    end\n    paragraph: content = "Clicked " + count + " times" end\nend\npage:\n    App: end\nend\n',
     want: (out) =>
       out.indexOf("<script>") >= 0 && out.indexOf("Clicked ${") >= 0,
+  },
+  {
+    name: "a page with a design builds",
+    kind: "layout",
+    lang: "en",
+    src: 'page:\n    design = "shadcn"\n    button: content = "Say \\"hi\\"" variant = "outline" end\n    switch: end\nend\n',
+    want: (out) =>
+      out.includes("--ds-ring-soft") && /<button[^>]*>Say .*hi/.test(out),
   },
   {
     name: "a page importing the UI package builds from the shipped std cache",

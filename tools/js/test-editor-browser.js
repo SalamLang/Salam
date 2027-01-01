@@ -633,6 +633,42 @@ server.listen(0, "127.0.0.1", async () => {
     if (wantWasm)
       await prefs.waitForSelector("#run:not([disabled])", { timeout: 120000 });
     await prefs.waitForSelector("#settings-btn[aria-expanded]");
+    const tools = await prefs.$$eval(
+      "#theme, #autorun, #settings-btn",
+      (list) =>
+        list.map((e) => ({
+          id: e.id,
+          width: Math.round(e.getBoundingClientRect().width),
+          label: e.querySelector(".tool-lbl").getBoundingClientRect().width,
+          title: e.title,
+          name: e.getAttribute("aria-label") || e.textContent.trim(),
+        })),
+    );
+    check(
+      lang + ": the toolbar buttons are icons with a name and a tooltip",
+      tools.length === 3 &&
+        tools.every((t) => t.width <= 40 && t.label <= 1 && t.title && t.name),
+      JSON.stringify(tools),
+    );
+    const offTitle = await prefs.getAttribute("#autorun", "title");
+    await prefs.click("#autorun");
+    const onTitle = await prefs.getAttribute("#autorun", "title");
+    await prefs.click("#autorun");
+    check(
+      lang + ": the auto-run tooltip tells if it is on",
+      offTitle !== onTitle &&
+        offTitle === (await prefs.getAttribute("#autorun", "title")),
+      offTitle + " / " + onTitle,
+    );
+    await prefs.setViewportSize({ width: 700, height: 800 });
+    check(
+      lang + ": the menu on small screens keeps the labels",
+      await prefs.$$eval(".controls .tool-lbl", (list) =>
+        list.every((e) => e.getBoundingClientRect().width > 20),
+      ),
+      "",
+    );
+    await prefs.setViewportSize({ width: 1280, height: 800 });
     check(
       lang + ": recent runs are hidden by default",
       await prefs.isHidden("#runsbox"),
@@ -657,6 +693,64 @@ server.listen(0, "127.0.0.1", async () => {
       await prefs.isHidden("#settings-panel"),
       "",
     );
+    if (wantWasm) {
+      const wrong =
+        lang === "fa"
+          ? "تابع اصلی:\n    چاپ_خط(الف)\n    چاپ_خط(ب)\nپایان\n"
+          : "func main:\n    println aa\n    println bb\nend\n";
+      const places = () =>
+        prefs.$eval("#output", (e) => e.textContent.split(" --> ").length - 1);
+      await setCode(prefs, wrong);
+      await prefs.click("#run");
+      await prefs
+        .waitForFunction(
+          () => document.querySelector("#output").textContent.includes(" --> "),
+          null,
+          { timeout: 30000 },
+        )
+        .catch(() => {});
+      const only = await prefs.textContent("#output");
+      const barText = await prefs.textContent("#errbar");
+      check(
+        lang + ": the error bar says what is wrong",
+        !barText.includes("-->") &&
+          barText.includes(lang === "fa" ? "'الف'" : "'aa'"),
+        barText,
+      );
+      await prefs.click("#errbar");
+      const marked = await prefs.$eval("#code", (c) =>
+        c.value.slice(c.selectionStart, c.selectionEnd),
+      );
+      check(
+        lang + ": the error bar selects the word with the error",
+        marked === (lang === "fa" ? "الف" : "aa"),
+        marked,
+      );
+      check(
+        lang + ": only the first error is shown",
+        (await places()) === 1,
+        only,
+      );
+      check(
+        lang + ": the first error says that more follow",
+        /\d/.test(only.trim().split("\n").pop()),
+        only,
+      );
+      await prefs.click("#settings-btn");
+      await prefs.click("#all-errors");
+      check(
+        lang + ": the setting shows all errors",
+        (await places()) > 1,
+        await prefs.textContent("#output"),
+      );
+      await prefs.click("#all-errors");
+      check(
+        lang + ": the setting hides the later errors again",
+        (await places()) === 1,
+        await prefs.textContent("#output"),
+      );
+      await prefs.keyboard.press("Escape");
+    }
     await prefs.close();
 
     const chart = await browser.newPage({

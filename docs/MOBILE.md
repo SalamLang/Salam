@@ -175,10 +175,17 @@ to see what a library was built for:
 
 What an app does not use stays out of it. The library exports only its JNI
 functions, so the linker drops device code the program never calls. The Java side
-comes in two sizes, `classes.dex` and the smaller `core/classes.dex`; the build
-takes the small one when the library names no class of an optional device feature
-(camera, Bluetooth, NFC, sensors and so on). A one-file page with no image also
-leaves out the image decoders.
+comes ready made in four sets, and the build takes the smallest one that has every
+class the library names:
+
+| set | device features | compressed bytes |
+| --- | --- | --- |
+| `core` | none of the optional ones | 83,540 |
+| `phone` | camera, location, secure storage, sign-in, links to other apps, vibration, device state | 107,149 |
+| `play` | sound, vibration, sensors, gamepads, Bluetooth | 110,515 |
+| all | every feature, also for an app that mixes the sets above | 186,846 |
+
+A one-file page with no image also leaves out the image decoders.
 
 ## Version, identity and salam.toml
 

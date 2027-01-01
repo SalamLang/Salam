@@ -33,6 +33,14 @@ mut g_su_saw_lambda := false
 mut g_su_wide := 0
 mut g_su_soft := false
 mut g_su_blank := false
+mut g_su_cur := -1
+mut g_su_clock := 0
+mut g_su_ran := Vector {} as Vector<int>
+mut g_su_chg := Vector {} as Vector<int>
+mut g_su_seen := Vector {} as Vector<int>
+mut g_su_dep := Vector {} as Vector<int>
+mut g_su_dep_at := Vector {} as Vector<int>
+mut g_su_dep_n := Vector {} as Vector<int>
 
 pub struct SuParents:
     pages: HashMap<int, int> = HashMap {} as HashMap<int, int>
@@ -76,10 +84,72 @@ func su_call_decl(s &: Sema, call: int): int:
 end
 
 func su_fn_idx(s &: Sema, decl: int): int:
-    if decl == 0 or not s.own_idx.Has(decl):
+    if decl == 0:
         ret -1
     end
-    ret s.own_idx.Get(decl)
+    fi := s.own_idx.GetOr(decl, -1)
+    if g_su_cur >= 0 and fi >= 0:
+        su_dep_note(fi)
+    end
+    ret fi
+end
+
+func su_dep_note(node: int):
+    if g_su_seen.Get(node) == g_su_clock:
+        ret
+    end
+    g_su_seen.Set(node, g_su_clock)
+    g_su_dep.Push(node)
+end
+
+func su_dep_start(nodes: int):
+    repeat nodes:
+        g_su_ran.Push(0)
+        g_su_chg.Push(0)
+        g_su_seen.Push(0)
+        g_su_dep_at.Push(0)
+        g_su_dep_n.Push(0)
+    end
+end
+
+func su_dep_stop():
+    g_su_cur = -1
+    g_su_clock = 0
+    g_su_ran.Free()
+    g_su_chg.Free()
+    g_su_seen.Free()
+    g_su_dep.Free()
+    g_su_dep_at.Free()
+    g_su_dep_n.Free()
+end
+
+func su_dep_settled(node: int): bool:
+    ran := g_su_ran.Get(node)
+    if ran == 0 or g_su_chg.Get(node) >= ran:
+        ret false
+    end
+    from := g_su_dep_at.Get(node)
+    repeat g_su_dep_n.Get(node) in i:
+        if g_su_chg.Get(g_su_dep.Get(from + i)) > ran:
+            ret false
+        end
+    end
+    ret true
+end
+
+func su_dep_enter(node: int):
+    g_su_clock++
+    g_su_cur = node
+    g_su_ran.Set(node, g_su_clock)
+    g_su_dep_at.Set(node, g_su_dep.Len())
+end
+
+func su_dep_leave(node: int, changed: bool):
+    g_su_dep_n.Set(node, g_su_dep.Len() - g_su_dep_at.Get(node))
+    g_su_cur = -1
+    if changed:
+        g_su_chg.Set(node, g_su_clock)
+    end
 end
 
 func su_dyn_first(s &: Sema, call: int): int:
@@ -3285,6 +3355,7 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
         s.sum_rchain.Push("")
         s.sum_rref.Push(false)
     end
+    su_cache_begin()
     repeat 3:
         repeat s.own_fns.Len() - start in ak:
             su_alias(s, a, start + ak)
@@ -3295,7 +3366,7 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
     // Which functions the compiler made itself is looked up in the package of
     // the caller, so a fact is the same whatever else is in this pass.
     saved_global := s.global
-    su_cache_begin()
+    su_dep_start(s.own_fns.Len() + g_fv_decl.Len())
     mut rounds := 0
     mut changed := true
     limit := s.own_fns.Len() - start + 30 + g_fv_decl.Len()
@@ -3303,8 +3374,14 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
         changed = false
         rounds++
         repeat s.own_fns.Len() - start in fk:
+            if su_dep_settled(start + fk):
+                continue
+            end
             s.global = s.own_glob.Get(start + fk)
-            if su_analyze(s, a, start + fk):
+            su_dep_enter(start + fk)
+            moved := su_analyze(s, a, start + fk)
+            su_dep_leave(start + fk, moved)
+            if moved:
                 changed = true
             end
         end
@@ -3312,6 +3389,7 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
             changed = true
         end
     end
+    su_dep_stop()
     if changed:
         fv_reset()
     end

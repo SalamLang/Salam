@@ -58,6 +58,22 @@ const body = (p) =>
     document.body.innerHTML.replace(/<script[^>]*>[\s\S]*?<\/script>/g, ""),
   );
 
+const filled = (p, x) =>
+  p
+    .waitForFunction(
+      (x) => {
+        const c = document.querySelector("#bar");
+        const at = Math.round((x * c.width) / 100);
+        return c.getContext("2d").getImageData(at, 2, 1, 1).data[3] === 255;
+      },
+      x,
+      { timeout: 1000 },
+    )
+    .then(
+      () => true,
+      () => false,
+    );
+
 async function open(browser, mode) {
   const page = await browser.newPage();
   const logs = [];
@@ -105,6 +121,10 @@ async function open(browser, mode) {
       () => window.__salam_state && window.__salam_state.status,
     )) === 200,
   );
+  check(
+    "a canvas is drawn after hydration",
+    (await filled(a.page, 2)) && !(await filled(a.page, 20)),
+  );
   await a.page.click("#inc");
   await a.page.click("#inc");
   check(
@@ -112,6 +132,7 @@ async function open(browser, mode) {
     (await a.page.textContent("#count")) === word + " 2",
     await a.page.textContent("#count"),
   );
+  check("a canvas follows the state after hydration", await filled(a.page, 20));
   const withCalls = await open(browser, (t) =>
     t.replace('"calls":{}', '"calls":{"F:162c1995:0":7}'),
   );

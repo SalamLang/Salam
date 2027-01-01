@@ -2157,7 +2157,7 @@ KVDelete`). Reconnecting is opt in: set `opts.max_reconnects` (negative =
   MessagePack-RPC: `Register NewServer HandleText Call DialClient`).
 - Browser/JS targets: **`dom`** (`ById Query QueryAll SetText SetHtml SetStyle OnEvent OffEvent SetTimeout EveryFrame Store*`; a missing element
   is JS null, not 0, so test `Exists(id)`; never `SetHtml` user text),
-  **`web.canvas`** (`Of Get FillRect BeginPath MoveTo LineTo Arc Fill FillText DrawImage`; paths pile up until `BeginPath`), **`web.keys`**
+  **`web.canvas`** (`Of Get FillRect BeginPath MoveTo LineTo Arc Fill FillText DrawImage`; paths pile up until `BeginPath`; web only, prefer `draw = (p: ui.Painter): ... end` on a `canvas`, which has the same commands, redraws when the state it reads changes and also works in native apps), **`web.keys`**
   (`Init Track Down Pressed`), **`node`** (Node.js interop: `Require GetProp CallS1 ...`; handles are `i64`, every number is f64). **`web`** itself
   holds the `Color Length Url` value types the layout DSL uses (§9); it is
   not a server.
@@ -2878,7 +2878,9 @@ changes nothing costs no re-render. Every `each` in a page or component needs a
 key (see below), and with it each component instance keeps its variables when
 rows are inserted, removed or reordered. Writes it cannot see (inside another
 package, through a pointer or a second name for a Vector) need
-`ui.Invalidate()`; `ui.ScopeRuns()` counts re-runs for tests. A written
+`ui.Invalidate()`; `ui.ScopeRuns()` counts re-runs for tests. A handler
+that needs its event takes `(e: ui.Event)` (`e.key`, `e.value`, `e.checked`,
+`e.local_x`, `e.Prevent()`, `e.Stop()`), the same on web and native. A written
 variable needs a visible type: a literal, a typed parameter or
 `value as Type` (`items := Vector {} as Vector<str>`). It works on the web
 too, in the page block built by `salam build --platform=web`: each instance renders

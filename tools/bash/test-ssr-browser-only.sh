@@ -14,7 +14,9 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 [ -n "$salam" ] || salam="$root/salam"
 case "$salam" in /* | [A-Za-z]:*) ;; *) salam="$root/$salam" ;; esac
 
-work=$(mktemp -d)
+# Raw JavaScript calls are allowed only inside the repository.
+mkdir -p "$root/build"
+work=$(mktemp -d "$root/build/ssr-browser.XXXXXX")
 trap 'rm -rf "$work"' EXIT INT TERM
 export SALAM_STD="$root/std"
 cd "$work" || exit 1

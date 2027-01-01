@@ -1,6 +1,7 @@
 // Compiles a page that imports the UI packages with a freshly linked playground
 // compiler and saves the std modules it produced, so the bundle can ship them
-// and a first build in the browser does not compile them again.
+// and a first build in the browser does not compile them again. The page schema
+// is saved next to them as schema.cache.
 //
 // Usage: node tools/js/editor-std-cache.js <bundle.js> <output file>
 
@@ -59,8 +60,16 @@ global.Module.onRuntimeInitialized = () => {
     if (!out.includes("std/gui/ui/")) {
       fail("the cache holds no UI module");
     }
+    const schema = Buffer.from(Module.FS.readFile(made + ".schema"));
     fs.writeFileSync(target, out);
-    console.log("std cache: " + out.length + " bytes");
+    fs.writeFileSync(path.join(path.dirname(target), "schema.cache"), schema);
+    console.log(
+      "std cache: " +
+        out.length +
+        " bytes, schema: " +
+        schema.length +
+        " bytes",
+    );
     process.exit(0);
   }, 0);
 };

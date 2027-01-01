@@ -742,9 +742,9 @@ did not pass does nothing (`Counter: name = "solo" end`).
 
 **Events that bubble.** A child sends a named event with an optional value,
 `emit("saved", value)` (Persian `برانگیز("ذخیره"، مقدار)`). Where a component
-is used, `on saved = (v: T): ... end` (Persian `هنگام ذخیره = ...`) handles
+is used, `saved = (v: T): ... end` (Persian `ذخیره = ...`) handles
 it. The event goes to the nearest use site that has a handler for the name,
-then on to every level above it up to the page, where an `on saved` line at
+then on to every level above it up to the page, where a `saved` line at
 the top of the page block is the last handler. A handler that calls `stop()`
 (Persian `بایست()`) ends the trip. Handlers take the value as their one typed
 parameter, or no parameter when they do not need it, and they change the
@@ -758,10 +758,10 @@ end
 component Toolbar:
     picked := "none"
     box:
-        Button: name = "save" on pressed = (n: str): picked = n end end
+        Button: name = "save" pressed = (n: str): picked = n end end
         Button:
             name = "quit"
-            on pressed = (n: str):
+            pressed = (n: str):
                 picked = n
                 stop()
             end
@@ -771,11 +771,11 @@ end
 
 component Panel:
     count := 0
-    Toolbar: on pressed = (): count++ end end
+    Toolbar: pressed = (): count++ end end
 end
 
 page:
-    on pressed = (n: str): println "page got " + n end
+    pressed = (n: str): println "page got " + n end
     Panel: end
 end
 ```
@@ -805,7 +805,7 @@ attribute). The tests are `tests/{en,fa}/ui/events_*.salam` and
 
 A handler written at a use site sends its own `emit` from the level where it
 is written, so a parent can turn a child's event into one of its own:
-`on pressed = (n: str): emit("changed", n) end`. `emit` only works in the page
+`pressed = (n: str): emit("changed", n) end`. `emit` only works in the page
 block and in components; a function of the program that calls it is an error
 (E012), because there is no instance to start from.
 

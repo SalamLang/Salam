@@ -126,6 +126,16 @@ const client = new Anthropic({
   }'`,
         },
         {
+          title: t("تبدیل گفتار به متن", "Speech to text"),
+          lang: "bash",
+          code: `curl ${API_BASE_URL}/audio/transcriptions \\
+  -H "Authorization: Bearer ${key}" \\
+  -F model=${API_MODEL} \\
+  -F language=${t("fa", "en")} \\
+  -F file=@voice.ogg`,
+          note: t("پرونده‌ی صوتی (Ogg/Opus، WebM، MP4، MP3، FLAC یا WAV) را می‌فرستید و متن آن را می‌گیرید. زبان fa یا en است و اگر نفرستید فارسی فرض می‌شود. سقف ساعتی آن با ورودی صوتی وب یکی است.", "Send a recording (Ogg/Opus, WebM, MP4, MP3, FLAC or WAV) and get its text back. The language is fa or en; without it Persian is assumed. The hourly allowance is shared with voice input on the web."),
+        },
+        {
           title: t("ساختار Anthropic", "Anthropic format"),
           lang: "bash",
           code: `curl ${API_BASE_URL}/v1/messages \\

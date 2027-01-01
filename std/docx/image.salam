@@ -1,0 +1,235 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package docx
+
+import archive
+import compress
+import conv
+import encoding.xml
+import mem
+import str
+
+const _EMU_PER_PIXEL := 9525
+const _MAX_WIDTH := 5731510
+const _NS_WP := "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+const _NS_R := "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+const _NS_A := "http://schemas.openxmlformats.org/drawingml/2006/main"
+const _NS_PIC := "http://schemas.openxmlformats.org/drawingml/2006/picture"
+
+struct _Picture:
+    pub extension: str = ""
+    pub mime: str = ""
+    pub width: int = 0
+    pub height: int = 0
+end
+
+func _byte(p: u8*, i: int): int: ret p[i] as int end
+
+func _big(p: u8*, i: int): int: ret _byte(p, i) * 256 + _byte(p, i + 1) end
+
+func _probe(data: compress.ByteBuf): _Picture:
+    mut out := _Picture {}
+    p := data.data as u8*
+    n := data.len
+    if n >= 24 and _byte(p, 0) == 137 and _byte(p, 1) == 80 and _byte(p, 2) == 78 and _byte(p, 3) == 71:
+        if _big(p, 16) == 0 and _big(p, 20) == 0:
+            out = _Picture { extension = "png", mime = "image/png", width = _big(p, 18), height = _big(p, 22) }
+        end
+    else n >= 10 and _byte(p, 0) == 71 and _byte(p, 1) == 73 and _byte(p, 2) == 70:
+        out = _Picture {
+            extension = "gif",
+            mime = "image/gif",
+            width = _byte(p, 6) + _byte(p, 7) * 256,
+            height = _byte(p, 8) + _byte(p, 9) * 256
+        }
+    else n >= 4 and _byte(p, 0) == 255 and _byte(p, 1) == 216:
+        mut i := 2
+        until i + 9 < n:
+            if _byte(p, i) != 255: break end
+            marker := _byte(p, i + 1)
+            if marker == 255:
+                i++
+                continue
+            end
+            if marker >= 192 and marker <= 207 and marker != 196 and marker != 200 and marker != 204:
+                out = _Picture { extension = "jpeg", mime = "image/jpeg", width = _big(p, i + 7), height = _big(p, i + 5) }
+                break
+            end
+            if marker == 1 or (marker >= 208 and marker <= 215):
+                i += 2
+            else:
+                i += 2 + _big(p, i + 2)
+            end
+        end
+    end
+    ret out
+end
+
+func _highest_drawing(x &: xml.Document, id: int): int:
+    mut best := 0
+    if xml.LocalName(x, id) == "docPr": best = conv.ParseIntOr(_attr(x, id, "id"), 0) as int end
+    mut ids := _element_ids(x, id)
+    defer ids.Free()
+    repeat ids.Len() in i:
+        below := _highest_drawing(x, ids.Get(i))
+        if below > best: best = below end
+    end
+    ret best
+end
+
+func _drawing_number(d &: Document): int:
+    mut best := 0
+    repeat d._parts.Len() in i:
+        part := d._parts.Ref(i)
+        if not part.parsed: continue end
+        here := _highest_drawing(part.dom, xml.Root(part.dom))
+        if here > best: best = here end
+    end
+    ret best + 1
+end
+
+func _media_name(d &: Document, extension: str): str:
+    folder := _dir_of(d._parts.Get(d._main).name)
+    defer mem.Free(folder as void*)
+    mut number := 1
+    mut out := ""
+    until out == "":
+        digits := conv.FormatInt(number as i64)
+        candidate := folder + "media/image" + digits + "." + extension
+        mem.Free(digits as void*)
+        if _find_part(d, candidate) < 0:
+            out = _keep(d, candidate)
+        end
+        mem.Free(candidate as void*)
+        number++
+    end
+    ret out
+end
+
+func _declare(d &: Document, prefix: str, uri: str):
+    p := d._parts.Ref(d._main)
+    root := xml.Root(p.dom)
+    name := "xmlns:" + prefix
+    defer mem.Free(name as void*)
+    if not xml.HasAttribute(p.dom, root, name): _set(d, d._main, root, name, uri) end
+end
+
+func _number(d &: Document, value: int): str:
+    ret _own(d, conv.FormatInt(value as i64))
+end
+
+func _element(d &: Document, parent: int, name: str): int:
+    ret _plain_element(d, d._main, parent, name)
+end
+
+func _extent(d &: Document, node: int, width: int, height: int):
+    _set(d, d._main, node, "cx", _number(d, width))
+    _set(d, d._main, node, "cy", _number(d, height))
+end
+
+func _draw(d &: Document, rel: str, number: int, width: int, height: int):
+    paragraph := _new_paragraph(d)
+    run := _append(d, d._main, paragraph, "r")
+    drawing := _append(d, d._main, run, "drawing")
+    inline_box := _element(d, drawing, "wp:inline")
+    extent := _element(d, inline_box, "wp:extent")
+    _extent(d, extent, width, height)
+    drawing_props := _element(d, inline_box, "wp:docPr")
+    id := _number(d, number)
+    _set(d, d._main, drawing_props, "id", id)
+    label := "Picture " + id
+    _set(d, d._main, drawing_props, "name", label)
+    mem.Free(label as void*)
+    graphic := _element(d, inline_box, "a:graphic")
+    _set(d, d._main, graphic, "xmlns:a", _NS_A)
+    graphic_data := _element(d, graphic, "a:graphicData")
+    _set(d, d._main, graphic_data, "uri", _NS_PIC)
+    picture := _element(d, graphic_data, "pic:pic")
+    _set(d, d._main, picture, "xmlns:pic", _NS_PIC)
+    about := _element(d, picture, "pic:nvPicPr")
+    about_id := _element(d, about, "pic:cNvPr")
+    _set(d, d._main, about_id, "id", id)
+    _set(d, d._main, about_id, "name", "Picture")
+    _element(d, about, "pic:cNvPicPr")
+    fill := _element(d, picture, "pic:blipFill")
+    blip := _element(d, fill, "a:blip")
+    _set(d, d._main, blip, "r:embed", rel)
+    stretch := _element(d, fill, "a:stretch")
+    _element(d, stretch, "a:fillRect")
+    shape := _element(d, picture, "pic:spPr")
+    transform := _element(d, shape, "a:xfrm")
+    offset := _element(d, transform, "a:off")
+    _set(d, d._main, offset, "x", "0")
+    _set(d, d._main, offset, "y", "0")
+    size := _element(d, transform, "a:ext")
+    _extent(d, size, width, height)
+    geometry := _element(d, shape, "a:prstGeom")
+    _set(d, d._main, geometry, "prst", "rect")
+    _element(d, geometry, "a:avLst")
+end
+
+@en "AddImageBytes"
+@fa "افزودن تصویر بایتی"
+pub func AddImageBytes(d &: Document, data: compress.ByteBuf, width: int, height: int) throw:
+    if d._main < 0:
+        throw _fail(ErrorKind.Other, "docx.closed", "the document is not open")
+    end
+    info := _probe(data)
+    if info.width <= 0 or info.height <= 0:
+        throw _fail(ErrorKind.Syntax, "docx.image", "not a PNG, JPEG or GIF image")
+    end
+    mut w := width > 0 ? width : 0
+    mut h := height > 0 ? height : 0
+    if w == 0 and h == 0:
+        w = info.width
+        h = info.height
+    else w == 0:
+        w = ((h as i64) * (info.width as i64) / (info.height as i64)) as int
+    else h == 0:
+        h = ((w as i64) * (info.height as i64) / (info.width as i64)) as int
+    end
+    mut across := (w as i64) * (_EMU_PER_PIXEL as i64)
+    mut down := (h as i64) * (_EMU_PER_PIXEL as i64)
+    if across > (_MAX_WIDTH as i64):
+        down = down * (_MAX_WIDTH as i64) / across
+        across = _MAX_WIDTH as i64
+    end
+    if down > (2000000000 as i64): down = 2000000000 as i64 end
+    if across < (1 as i64): across = 1 as i64 end
+    if down < (1 as i64): down = 1 as i64 end
+    name := _media_name(d, info.extension)
+    mut copy := compress.NewByteBuf()
+    compress.BufPushBytes(copy, data.data, data.len)
+    d._parts.Push(_Part { name = str.Clone(name), data = copy })
+    try _content_type(d, "Default", info.extension, info.mime)
+    rooted := "/" + name
+    defer mem.Free(rooted as void*)
+    rel := try _relate(d, _REL_TYPES + "image", rooted)
+    _declare(d, "wp", _NS_WP)
+    _declare(d, "r", _NS_R)
+    number := _drawing_number(d)
+    _draw(d, rel, number, across as int, down as int)
+end
+
+@en "AddImage"
+@fa "افزودن تصویر"
+pub func AddImage(d &: Document, path: str, width: int, height: int) throw:
+    mut found := false
+    mut data := archive.ReadBinaryFile(path, found)
+    defer compress.BufFree(data)
+    if not found:
+        throw _fail(ErrorKind.NotFound, "docx.open", "cannot open the image").WithPath(path)
+    end
+    try AddImageBytes(d, data, width, height)
+end

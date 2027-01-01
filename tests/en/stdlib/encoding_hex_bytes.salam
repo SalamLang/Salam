@@ -1,0 +1,193 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import encoding
+import mem
+import net.shadowsocks
+import tls
+
+const PAD := 32
+const MOST := 300
+
+struct Random:
+    pub state: u64 = 88172645463325252
+
+    pub func Next(): int:
+        this.state ^= this.state << 13
+        this.state ^= this.state >> 7
+        this.state ^= this.state << 17
+        ret (this.state >> 33) as int
+    end
+end
+
+func at(p: void*, i: int): void*: ret (p as i64 + i as i64) as void* end
+
+func value(c: int): int:
+    if c >= 48 and c <= 57: ret c - 48 end
+    if c >= 97 and c <= 102: ret c - 87 end
+    if c >= 65 and c <= 70: ret c - 55 end
+    ret -1
+end
+
+func slow_decode(text: u8*, pairs: int, out: u8*): int:
+    repeat pairs in i:
+        hi := value(text[i * 2] as int)
+        lo := value(text[i * 2 + 1] as int)
+        if hi < 0 or lo < 0: ret i end
+        out[i] = (hi * 16 + lo) as u8
+    end
+    ret pairs
+end
+
+func clean(p: u8*, from: int, stop: int): bool:
+    mut i := from
+    until i < stop:
+        if p[i] != 0xA5: ret false end
+        i++
+    end
+    ret true
+end
+
+func round_trips(r &: Random): int:
+    digits := "0123456789abcdef"
+    raw := mem.MustAllocate(MOST + 64)
+    out := mem.MustAllocate(MOST + 128)
+    mut bad := 0
+    repeat MOST + 1 in n:
+        repeat 8 in shift:
+            from := at(raw, shift) as u8*
+            repeat n in i: from[i] = (r.Next() & 255) as u8 end
+            text := encoding.HexEncodeBytes(from as void*, n)
+            if text.Len() != n * 2: bad++ end
+            repeat n in i:
+                if text[i * 2] != digits[from[i] as int >> 4]: bad++ end
+                if text[i * 2 + 1] != digits[from[i] as int & 15]: bad++ end
+            end
+            mem.Set(out, 0xA5, (MOST + 128) as u64)
+            start := PAD + 7 - shift
+            into := at(out, start) as u8*
+            if encoding.HexDecodeBytes(text as void*, n, into as void*) != n: bad++ end
+            repeat n in i:
+                if into[i] != from[i]: bad++ end
+            end
+            if not clean(out as u8*, 0, start) or not clean(out as u8*, start + n, MOST + 128): bad++ end
+            mem.Free(text as void*)
+        end
+    end
+    mem.Free(raw)
+    mem.Free(out)
+    ret bad
+end
+
+func every_byte_everywhere(): int:
+    good := "0123456789abcdefABCDEF9876543210"
+    text := mem.MustAllocate(40) as u8*
+    fast := mem.MustAllocate(40) as u8*
+    slow := mem.MustAllocate(40) as u8*
+    mut bad := 0
+    repeat 32 in place:
+        repeat 256 in c:
+            repeat 32 in i: text[i] = good[i] as u8 end
+            text[place] = c as u8
+            mem.Set(fast as void*, 0xA5, 40)
+            mem.Set(slow as void*, 0xA5, 40)
+            a := encoding.HexDecodeBytes(text as void*, 16, fast as void*)
+            b := slow_decode(text, 16, slow)
+            if a != b: bad++ end
+            repeat 40 in i:
+                if fast[i] != slow[i]: bad++ end
+            end
+        end
+    end
+    mem.Free(text as void*)
+    mem.Free(fast as void*)
+    mem.Free(slow as void*)
+    ret bad
+end
+
+func random_text(r &: Random): int:
+    some := "0123456789abcdefABCDEF/:@G`g 0123456789"
+    text := mem.MustAllocate(MOST * 2 + 16) as u8*
+    fast := mem.MustAllocate(MOST + 16) as u8*
+    slow := mem.MustAllocate(MOST + 16) as u8*
+    mut bad := 0
+    repeat 5000:
+        n := r.Next() % MOST
+        rare := (r.Next() & 127) + 1
+        repeat n * 2 in i:
+            text[i] = some[r.Next() % rare == 0 ? r.Next() % some.Len() : r.Next() % 22] as u8
+        end
+        mem.Set(fast as void*, 0xA5, (MOST + 16) as u64)
+        mem.Set(slow as void*, 0xA5, (MOST + 16) as u64)
+        if encoding.HexDecodeBytes(text as void*, n, fast as void*) != slow_decode(text, n, slow):
+            bad++
+        end
+        repeat MOST + 16 in i:
+            if fast[i] != slow[i]: bad++ end
+        end
+    end
+    mem.Free(text as void*)
+    mem.Free(fast as void*)
+    mem.Free(slow as void*)
+    ret bad
+end
+
+func decoded(text: str): str:
+    try:
+        ret encoding.HexDecode(text)
+    catch e:
+        ret e.ToStr()
+    end
+end
+
+func socks_buffer(text: str):
+    mut b := shadowsocks.BufFromHex(text)
+    print b.bad, " ", b.len, " "
+    println shadowsocks.BufToHex(b)
+    shadowsocks.BufFree(b)
+end
+
+func tls_buffer(text: str):
+    mut b := tls.HexDecodeBuf(text)
+    println tls.HexEncodeBuf(b)
+    tls.FreeBuf(b)
+end
+
+func main:
+    mut r := Random {}
+    println "round trips", round_trips(r)
+    println "every byte", every_byte_everywhere()
+    println "random text", random_text(r)
+    println encoding.HexEncodeBytes(null, 0) == "",
+        encoding.HexEncode("") == "",
+        encoding.HexEncode("Salam")
+    each text in [
+        "", "53616C616d", "53616c616d2c20776f726c6421", "5", "536", "53616c616d2c20776f726c642",
+        "5g", "g5", "53616c616d2c2077zf726c6421", "53616c616d2c20776z726c6421",
+        "53616c616d2c20776f726c642 ", "53616c616d2c2077 f726c6421"
+    ]:
+        println decoded(text)
+    end
+    each text in [
+        "", "00ff10", "abc", "0011223344556677889g", "001122334455667788990G11", "zz"
+    ]:
+        socks_buffer(text)
+    end
+    each text in [
+        "", "00ff10", "abc", "00 11 22 33 44 55 66 77 88", "00112233445566778 899:aabb", "x1y2z"
+    ]:
+        tls_buffer(text)
+    end
+end

@@ -76,6 +76,8 @@ struct LnNames:
     pub reactive: str = "Reactive"
     pub instance: str = "Instance"
     pub fresh: str = "Fresh"
+    pub hook: str = "Hook"
+    pub hook_off: str = "HookCleanup"
     pub site: str = "ScopeSite"
     pub touch: str = "TouchInstance"
     pub touch_vars: str = "TouchInstanceVars"
@@ -111,6 +113,7 @@ struct LnGen:
     pub req: bool = false
     pub seq: int = 0
     pub joined: Vector<bool> = Vector {}
+    pub hook_off: bool = false
 end
 
 func ln_names(pack: lp.Langpack): LnNames:
@@ -148,6 +151,8 @@ func ln_names(pack: lp.Langpack): LnNames:
     n.reactive = "راه اندازی واکنش"
     n.instance = "نمونه بخش"
     n.fresh = "نمونه تازه"
+    n.hook = "قلاب بخش"
+    n.hook_off = "پاک سازی قلاب"
     n.site = "جایگاه دامنه"
     n.touch = "لمس نمونه"
     n.touch_vars = "لمس متغیرهای نمونه"
@@ -1193,6 +1198,46 @@ func ln_comp_stores(g &: LnGen, a &: at.Ast, blk: int, kname: str, render: bool)
     end
 end
 
+// ln_hooks registers the hooks of a component with the scope of its instance.
+// The registration runs each time the scope does, so the bodies always see
+// the latest values of the component.
+func ln_hooks(g &: LnGen, a &: at.Ast, blk: int):
+    mut nth := 0
+    repeat at.ChildCount(a, blk) in i:
+        hid := at.Child(a, blk, i)
+        if at.KindOf(a, hid) != at.AST_LAYOUT_HOOK:
+            continue
+        end
+        h := at.Get(a, hid)
+        mut key := ln_quote("")
+        if h.b != 0:
+            mut ids := Vector {} as Vector<int>
+            defer ids.Free()
+            g_ln_rx_vars.Clear()
+            ln_rx_scan(g.rx, a, h.b, ids)
+            mut vars := g_ln_rx_vars
+            g_ln_rx_vars = Vector {} as Vector<int>
+            defer vars.Free()
+            ln_rx_unc_add(g.rx, ids, vars)
+            kidx := g.lw.slots.Len()
+            g.lw.slots.Push(LoSlot { kind = SL_TEXT, expr = h.b })
+            key = g.nm.ui + "." + g.nm.page_tmp + "(" + ln_dyn_name(kidx) + ")"
+        end
+        idx := g.lw.slots.Len()
+        g.lw.slots.Push(LoSlot { kind = SL_TEXT, expr = h.a })
+        ln_call(
+            g,
+            g.nm.hook,
+            co.U64Toa(nth as u64) + g.nm.sep + ln_quote(h.name) + g.nm.sep + key + g.nm.sep +
+                ln_dyn_name(idx)
+        )
+        nth++
+        if lo_hr_called(a, h.a, "salamHookOff"):
+            g.hook_off = true
+        end
+    end
+end
+
 func ln_comp(g &: LnGen, a &: at.Ast, nid: int):
     n := at.Get(a, nid)
     ci := n.value_int as int
@@ -1206,7 +1251,8 @@ func ln_comp(g &: LnGen, a &: at.Ast, nid: int):
             has_state = true
         end
     end
-    if deps.Len() == 0 and not has_state and n.d == 0:
+    has_hook := lo_has_hook(a, n.b)
+    if deps.Len() == 0 and not has_state and not has_hook and n.d == 0:
         g.in_comp++
         ln_items(g, a, n.b)
         g.in_comp--
@@ -1242,6 +1288,9 @@ func ln_comp(g &: LnGen, a &: at.Ast, nid: int):
             ln_line(g, g.nm.kw_end)
         end
         ln_comp_stores(g, a, n.b, kname, true)
+    end
+    if has_hook:
+        ln_hooks(g, a, n.b)
     end
     g.in_comp++
     ln_items(g, a, n.b)
@@ -1998,6 +2047,10 @@ func ln_source(g &: LnGen, with_main: bool): str:
     end
     s += n.kw_func + " " + NATIVE_PAGE_VIEW + "(__salam_b: " + n.ui + "." + n.builder + "):\n" +
         rline + str.BufStr(g.out) + n.kw_end + "\n\n"
+    if g.hook_off:
+        s += n.kw_func + " salamHookOff(__salam_f: " + n.kw_func + " ()):\n    " + n.ui + "." +
+            n.hook_off + "(__salam_f)\n" + n.kw_end + "\n\n"
+    end
     if with_main:
         s += n.kw_func + " " + n.entry + ":\n"
         if g_lo_routes_on:

@@ -120,7 +120,7 @@ decides how deep it goes.
   needs a type (E456).
 - Each node has its own state. In a list of children the `key` of the row
   carries that state when the rows move.
-- Hooks (`on mount:` and the others) run for each node.
+- Hooks (`mount` and the others) run for each node.
 - A callback parameter is passed on unchanged (`pick = pick`). Content, slots
   and `on` handlers cannot be given to a recursive component (E457).
 - Drawing stops after 128 levels or 20000 uses under one outer use, and says so

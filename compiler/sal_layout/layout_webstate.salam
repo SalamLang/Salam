@@ -496,12 +496,31 @@ func ws_func(r &: LnReact, wc &: WsCtx, a &: at.Ast, fid: int):
     ws_visit(r, wc, a, f.a, locals)
 end
 
+// ws_hook_deps makes a global that only a 'change' hook watches wake the
+// instance of the hook, as a global that its elements show does.
+func ws_hook_deps(r &: LnReact, wc &: WsCtx, a &: at.Ast):
+    repeat g_lo_hk_watch.Len() in k:
+        lam := g_lo_hk_watch.Get(k)
+        inst := ws_owner_of(wc, g_lo_hk_wi.Get(k))
+        if lam == 0 or inst < 0:
+            continue
+        end
+        mut deps := Vector {} as Vector<int>
+        ln_rx_scan(r, a, at.Get(a, lam).a, deps)
+        each d in deps:
+            wc.dep_inst.Push(inst)
+            wc.dep_id.Push(d)
+        end
+        deps.Free()
+    end
+end
+
 func ws_mark_program(r &: LnReact, wc &: WsCtx, a &: at.Ast, prog: int):
     repeat at.ChildCount(a, prog) in i:
         did := at.Child(a, prog, i)
         k := at.KindOf(a, did)
         if k == at.AST_FUNC_DEF:
-            // The function of an 'on change' hook that reports its values
+            // The function of a 'change' hook that reports its values
             // only reads them, and runs after every flush: it must not ask
             // for another one.
             if not str.StartsWith(at.Get(a, did).name, "__salam_hookw_"):
@@ -533,6 +552,9 @@ func ws_counts_runs(a &: at.Ast, nid: int): bool:
     n := at.Get(a, nid)
     if n.kind == at.AST_LAMBDA:
         ret false
+    end
+    if lo_is_draw_call(n):
+        ret true
     end
     if n.kind == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_MEMBER:
         m := at.Get(a, n.a).name
@@ -876,6 +898,10 @@ func ws_ws_scan(a &: at.Ast, nid: int, out &: Vector<int>):
         if str.StartsWith(n.name, "__salam_ws_"):
             ln_rx_add(out, str.Substr(n.name, 11, str.Len(n.name) - 11).ToInt())
         end
+        ret
+    end
+    if lo_is_draw_call(n) and at.KindOf(a, n.list.Get(0)) == at.AST_LAMBDA:
+        ws_ws_scan(a, at.Get(a, n.list.Get(0)).a, out)
         ret
     end
     ws_ws_scan(a, n.a, out)
@@ -2773,6 +2799,7 @@ pub func PrepareWebState(log: lg.Logger, pack: lp.Langpack, a &: at.Ast, prog: i
         end
     end
     gen_std_close()
+    ws_hook_deps(r, wc, a)
     ws_drop_mark_index()
     dg.Free(quiet)
     ws_mark_program(r, wc, a, prog)
@@ -2964,7 +2991,7 @@ pub func WebStateRuntime(views: Vector<str>, inits: Vector<str>, hooks: Vector<s
         s += StyleRuntimeJsFor()
     end
     s += lo_rec_runtime_js()
-    // Component hooks (`on mount:`, `on unmount:`, `on change ...:`) run from
+    // Component hooks (`mount`, `unmount` and `change`) run from
     // ws_hook_js. window.__salam_lifecycle = { mount, update, unmount, cleanup }
     // stays as an optional host integration per region.
     if os.Env("SALAM_UI_TRACE").Len() > 0:
@@ -3075,6 +3102,9 @@ function __salam_strip(list) {
             st.parentNode.removeChild(st.nextSibling);
         }
     }
+    box.querySelectorAll("canvas").forEach(function (c) {
+        c.removeAttribute("data-drawn");
+    });
     var quiet = box.querySelectorAll("noscript");
     for (var q = 0; q < quiet.length; q++) {
         quiet[q].textContent = "";
@@ -3350,7 +3380,7 @@ window.__salam_bind = function (f) {
 };
 //>bind
 function salamWsTouch(i) {
-    if (!__salam_dirty) {
+    if (!__salam_dirty || window.__salam_drawing) {
         return;
     }
     if (__salam_dirty.indexOf(i) < 0) {

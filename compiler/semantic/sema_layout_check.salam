@@ -14,6 +14,7 @@ include lp "../langpack.salam"
 
 mut g_lay_sp_comps := Vector {} as Vector<str>
 mut g_lay_known_comps := Vector {} as Vector<str>
+mut g_lay_included_comps := Vector {} as Vector<str>
 mut g_lay_res_comps := HashMap {} as HashMap<str, bool>
 mut g_lay_res_on := false
 
@@ -408,7 +409,7 @@ func lay_resolve_walk(a &: at.Ast, nid: int, stack &: Vector<int>):
             end
         end
         mut ei := -1
-        if not lay_res_is_comp(at.Get(a, cid).name):
+        if at.Get(a, cid).op > 0 or not lay_res_is_comp(at.Get(a, cid).name):
             ei = lay_resolve_elem(a, cid, stack)
         end
         if ei >= 0:
@@ -442,15 +443,24 @@ func lay_res_is_comp(name: str): bool:
     ret g_lay_res_comps.Has(name)
 end
 
-func lay_res_collect_comps(a &: at.Ast):
+func lay_res_collect_comps(a &: at.Ast, prog: int):
     g_lay_res_comps.Free()
     g_lay_res_comps = HashMap {} as HashMap<str, bool>
-    if not g_lay_res_on:
+    if not g_lay_res_on and prog == 0:
         ret
     end
-    each id in a.components:
-        if at.IsComponent(a, id):
-            g_lay_res_comps.Put(at.Get(a, id).name, true)
+    if g_lay_res_on:
+        each id in a.components:
+            if at.IsComponent(a, id):
+                g_lay_res_comps.Put(at.Get(a, id).name, true)
+            end
+        end
+    else:
+        repeat at.ChildCount(a, prog) in i:
+            cid := at.Child(a, prog, i)
+            if at.IsComponent(a, cid):
+                g_lay_res_comps.Put(at.Get(a, cid).name, true)
+            end
         end
     end
     each kn in g_lay_known_comps:
@@ -458,12 +468,14 @@ func lay_res_collect_comps(a &: at.Ast):
     end
 end
 
-func layout_resolve(a &: at.Ast, lb: int):
+// layout_resolve ties each element to its schema entry. With 'prog' the page
+// may still use the components of that program, and those keep their own names.
+func layout_resolve(a &: at.Ast, lb: int, prog: int):
     if lb == 0:
         ret
     end
     lay_ensure()
-    lay_res_collect_comps(a)
+    lay_res_collect_comps(a, prog)
     mut stack := Vector {} as Vector<int>
     defer stack.Free()
     stack.Push(lay_elem_by_key("page"))
@@ -700,6 +712,18 @@ func lay_check_spelling(s &: Sema, a &: at.Ast, body: int):
             co.Format1(i18.Tr("write '%s'"), co.ArgStr(g_lay_sp_hit_off.Get(i)))
         )
     end
+end
+
+func lay_check_focus_names(s &: Sema, a &: at.Ast):
+    repeat g_sm_focus_comps.Len() in i:
+        comp := at.Get(a, g_sm_focus_comps.Get(i))
+        g_lay_locals.Clear()
+        lay_collect_locals(a, g_sm_focus_comps.Get(i))
+        lay_collect_locals(a, comp.a)
+        lay_check_spelling(s, a, comp.a)
+        lay_check_language(s, a, comp.a)
+    end
+    g_sm_focus_comps.Clear()
 end
 
 func lay_token_display(t: str): str:
@@ -1119,6 +1143,7 @@ func lay_check_style_attr(
         if lay_list_runtime(s, a, vid) != 0:
             ret false
         end
+        skipfold = StyleNumText(a, vid, numtext)
     else:
         if v.kind == at.AST_LITERAL and v.value_kind == tok.TV_STRING and
             StyleTextIsRuntime(v.value_str):
@@ -1191,6 +1216,23 @@ func lay_check_style_attr(
                         "a value written with English digits and marks (this is an English file)"
                     )
                 )
+            )
+        )
+        ret true
+    end
+    typed := quoted and not v.value_bool and not lay_text_style_kind(sa.prop)
+    if (v.kind == at.AST_CALL or typed) and str.StartsWith(text, "calc(") and str.EndsWith(
+        text, ")"
+    ):
+        serr(
+            s,
+            18,
+            span_of(a, vid),
+            co.Format3(
+                i18.Tr("invalid value for '%s': for '%s' write %s"),
+                co.ArgStr(name),
+                co.ArgStr(text),
+                co.ArgStr(str.Replace(text.Substr(5, str.Len(text) - 6), "px", ""))
             )
         )
         ret true
@@ -3260,6 +3302,9 @@ func sema_check_layout_component(s &: Sema, a &: at.Ast, nid: int):
     each kn in g_lay_known_comps:
         ck.comps.Push(kn)
     end
+    each inc in g_lay_included_comps:
+        ck.comps.Push(inc)
+    end
     g_lay_locals.Clear()
     lay_collect_locals(a, nid)
     lay_collect_locals(a, at.Get(a, nid).a)
@@ -3418,6 +3463,9 @@ func sema_check_layout(s &: Sema, a &: at.Ast, nid: int, _parent: str):
     each kn in g_lay_known_comps:
         ck.comps.Push(kn)
     end
+    each inc in g_lay_included_comps:
+        ck.comps.Push(inc)
+    end
     ck.unexpanded = lay_tree_has_include(a, nid)
     ck.runtime = lbnode.view_glue
     if not g_lay_schema_reported:
@@ -3433,11 +3481,14 @@ func sema_check_layout(s &: Sema, a &: at.Ast, nid: int, _parent: str):
             )
         end
     end
+    if focus_on(s):
+        lay_check_focus_names(s, a)
+    end
     g_lay_locals.Clear()
     lay_collect_locals(a, nid)
     lay_check_spelling(s, a, nid)
     lay_check_language(s, a, nid)
-    layout_resolve(a, nid)
+    layout_resolve(a, nid, s.program)
     root := lay_elem_by_key("page")
     if lay_elem_attr(a, nid, "repeat") != 0 and lay_subtree_has_id(a, nid):
         serr(

@@ -732,6 +732,10 @@ pub func SetStdlibRoot(root: str):
     set_stdlib_root_impl(root)
 end
 
+pub func CheckoutRoot(target: str): str:
+    ret checkout_root(target)
+end
+
 pub func GetStdlibRoot(): str:
     ret get_stdlib_root()
 end
@@ -963,6 +967,7 @@ pub func Run(sm &: Sema, a &: at.Ast, program: int): bool:
         ret diff_models_only(sm, a, program)
     end
     sema_check_toplevel_order(sm, a, program)
+    focus_enter(sm, program)
     sema_check_pass(sm, a, program)
     lazy_drain(sm, a)
     server_reach_finish(sm, a, program)
@@ -986,6 +991,7 @@ pub func Run(sm &: Sema, a &: at.Ast, program: int): bool:
     )
     if not sm.in_pkg:
         server_export_funcs(sm, a, program)
+        focus_leave(sm, a, program)
         server_state_reset()
     end
     ret dg.ErrorCount(sm.diag) == 0 and not sm.pkg_source_failed
@@ -1107,6 +1113,16 @@ end
 
 pub func LayoutSchemaInit(root: str):
     layout_schema_init(root)
+end
+
+// LayoutSchemaShipped lets the schema be read from the saved copy in std.
+pub func LayoutSchemaShipped():
+    g_lay_shipped = true
+end
+
+pub func LayoutSchemaSaved(): str:
+    lay_ensure()
+    ret g_lay_schema_errors.Len() == 0 ? K_LAY_SHIPPED + schema_snapshot_text() : ""
 end
 
 pub func LayoutSchemaKeep():
@@ -1237,6 +1253,15 @@ pub func LayoutAddKnownComponents(names: Vector<str>):
     end
 end
 
+// LayoutSetIncludedComponents names the components that the page being built
+// gets from the files it includes.
+pub func LayoutSetIncludedComponents(names: Vector<str>):
+    g_lay_included_comps.Clear()
+    each n in names:
+        g_lay_included_comps.Push(n)
+    end
+end
+
 pub func LayoutSetOutsideComponents(names: Vector<str>):
     g_lay_outside_comps.Clear()
     each n in names:
@@ -1248,6 +1273,7 @@ pub func LayoutForgetReported():
     g_lay_bare_seen.Free()
     g_lay_bare_seen = HashMap {} as HashMap<str, bool>
     g_lay_lang_seen.Clear()
+    g_lay_sp_reported.Clear()
     g_lay_bare_defer.Clear()
 end
 
@@ -1256,7 +1282,7 @@ pub func LayoutResolveComponents(enabled: bool):
 end
 
 pub func LayoutResolve(a &: at.Ast, lb: int):
-    layout_resolve(a, lb)
+    layout_resolve(a, lb, 0)
 end
 
 pub func LayoutElemOf(a &: at.Ast, el: int): int:
@@ -1295,6 +1321,27 @@ pub func LayoutAttrSpelling(name: str, fa: bool): str:
         end
     end
     ret ""
+end
+
+pub func LayoutAttrSpellingOn(elem: str, name: str, code: bool, fa: bool): str:
+    mapped := LayoutAttrSpelling(name, fa)
+    styled := StyleAttrSpelling(name, fa)
+    if str.Len(styled) == 0 or (str.Len(mapped) > 0 and ResolveStyleAttr(mapped).ok):
+        ret str.Len(mapped) > 0 ? mapped : styled
+    end
+    ei := lay_elem_lookup(elem)
+    key := lay_attr_key_for(ei, name)
+    ai := str.Len(key) > 0 ? lay_attr_for(ei, key) : -1
+    if ai >= 0:
+        own := g_lay_attrs.Get(ai)
+        mine := str.Len(own.scope) > 0 and own.dest != LA_CSS and own.dest != LA_HTML_OR_CSS and
+            (own.vtype == VT_INT or own.vtype == VT_UINT or own.vtype == VT_BOOL or
+                own.vtype == VT_ENUM)
+        if mine or (code and own.vtype == VT_CODE):
+            ret fa ? own.fa_name : key
+        end
+    end
+    ret styled
 end
 
 pub func LayoutElemCount(): int:
@@ -1540,6 +1587,36 @@ pub func SetStrictValues(enabled: bool):
     g_sm_strict_values = enabled
 end
 
+pub func SetFocus(file: str):
+    g_sm_focus = str.Len(file) > 0 ? str.Clone(os.RealPath(file)) : ""
+    g_sm_focus_seen.Free()
+    g_sm_focus_seen = HashMap {} as HashMap<str, bool>
+    g_sm_focus_comps.Clear()
+    if str.Len(file) > 0:
+        g_sm_focus_mixed = false
+    end
+end
+
+pub func FocusComponent(a &: at.Ast, comp: int, fa: bool):
+    lay_ensure()
+    g_sm_focus_comps.Push(comp)
+    if lay_lang_mixes(a, at.Get(a, comp).a, fa):
+        g_sm_focus_mixed = true
+    end
+end
+
+pub func FocusMixed(): bool:
+    ret g_sm_focus_mixed
+end
+
+pub func ForgetFocusComponents():
+    g_sm_focus_comps.Clear()
+end
+
+pub func RestFocus(rests: bool):
+    g_sm_focus_rests = rests
+end
+
 pub func SetDeclsOnly(sm &: Sema):
     sm.decls_only = true
 end
@@ -1730,6 +1807,8 @@ pub func LvalueMutable(
     ret v == LV_OK
 end
 
+// ExePath gives the full path of this compiler, so it still works for a child
+// that runs in another folder.
 pub func ExePath(out &: str): bool:
     args := os.Args()
     defer args.Free()
@@ -1739,9 +1818,13 @@ pub func ExePath(out &: str): bool:
     argv0 := args.Get(0)
     if str.Len(pth.PathDir(argv0)) > 0:
         out = argv0
-        ret true
+    else not FindPathTool(argv0, out):
+        ret false
     end
-    ret FindPathTool(argv0, out)
+    if not pth.PathIsAbs(out):
+        out = pth.PathJoin(os.Cwd(), out)
+    end
+    ret true
 end
 
 pub func ReadReleaseReceipt(): str:

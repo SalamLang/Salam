@@ -1,0 +1,389 @@
+@en "bleserver"
+@fa "سرویس دهنده بلوتوث"
+package bleserver
+
+import device.ble
+import gui.device
+import mem
+import str
+
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "max_services"
+@fa "بیشینه‌سرویس‌ها"
+pub const max_services := 16
+
+mut _listening := false
+mut _plan := Vector {} as Vector<ble.Service>
+mut _values := HashMap {} as HashMap<str, str>
+mut _on_write := (_id: str, _s: str, _c: str, _d: Vector<u8>): _listening = true end
+mut _on_client := (_id: str, _here: bool): _listening = true end
+mut _on_subscribe := (_id: str, _s: str, _c: str, _on: bool): _listening = true end
+
+@en "ServerState"
+@fa "وضعیت‌سرویس‌دهنده"
+pub enum ServerState:
+    @en "Stopped"
+    @fa "متوقف"
+    Stopped, @en "Starting"
+    @fa "در حال آغاز"
+    Starting, @en "Running"
+    @fa "روشن"
+    Running, @en "Denied"
+    @fa "رد شده"
+    Denied, @en "Failed"
+    @fa "ناموفق"
+    Failed
+end
+
+func _nibble(c: int): int:
+    if c >= 48 and c <= 57:
+        ret c - 48
+    end
+    ret c >= 97 and c <= 102 ? c - 87 : -1
+end
+
+func _hex(data: Vector<u8>): str:
+    digits := "0123456789abcdef"
+    mut b := str.NewBuilder()
+    each x in data:
+        v := x as int
+        str.BufAppendChar(b, digits[v >> 4] as int)
+        str.BufAppendChar(b, digits[v & 15] as int)
+    end
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+func _unhex(text: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    repeat text.Len() / 2 in i:
+        hi := _nibble(text[i * 2] as int)
+        lo := _nibble(text[i * 2 + 1] as int)
+        if hi < 0 or lo < 0:
+            ret out
+        end
+        out.Push(((hi << 4) | lo) as u8)
+    end
+    ret out
+end
+
+func _drop(s: str):
+    if s.Len() > 0:
+        mem.Free(s as void*)
+    end
+end
+
+func _property(service: str, characteristic: str): int:
+    each s in _plan:
+        if ble.SameUuid(s.uuid, service):
+            each c in s.characteristics:
+                if ble.SameUuid(c.uuid, characteristic):
+                    ret c.properties
+                end
+            end
+        end
+    end
+    ret -1
+end
+
+func _tell(f: Vector<str>):
+    switch f[0]:
+        "c", "d":
+            hook := _on_client
+            hook(f[1], f[0] == "c")
+            break
+        end
+        "s", "u":
+            hook := _on_subscribe
+            hook(f[1], f[2], f[3], f[0] == "s")
+            break
+        end
+        "w":
+            hook := _on_write
+            hook(f[1], f[2], f[3], _unhex(f[4]))
+            break
+        end
+    end
+end
+
+func _drain():
+    all := _os_take()
+    if all.Len() == 0:
+        ret
+    end
+    records := all.Split("\x1e")
+    mem.Free(all as void*)
+    defer records.FreeAll()
+    each record in records:
+        fields := record.Split("\x1f")
+        if fields.Len() == 5:
+            _tell(fields)
+        end
+        fields.FreeAll()
+    end
+end
+
+func _listen():
+    if not _listening:
+        _listening = true
+        device.Listen((): _drain() end)
+    end
+end
+
+func _push(id: str, service: str, characteristic: str, data: Vector<u8>): bool:
+    bits := _property(service, characteristic)
+    if bits < 0 or (bits & (ble.prop_notify | ble.prop_indicate)) == 0 or
+        data.Len() > ble.max_value:
+        ret false
+    end
+    s := ble.FullUuid(service)
+    c := ble.FullUuid(characteristic)
+    text := _hex(data)
+    defer _drop(s)
+    defer _drop(c)
+    defer mem.Free(text as void*)
+    ret _os_notify(id, s, c, text)
+end
+
+func _store(service: str, characteristic: str, text: str):
+    k := service + "|" + characteristic
+    if _values.Has(k):
+        mem.Free(_values.Get(k) as void*)
+        _values.Put(k, str.Clone(text))
+        mem.Free(k as void*)
+    else:
+        _values.Put(k, str.Clone(text))
+    end
+end
+
+func _restore():
+    each s in _plan:
+        each c in s.characteristics:
+            k := s.uuid + "|" + c.uuid
+            if _values.Has(k):
+                _ok := _os_set_value(s.uuid, c.uuid, _values.Get(k))
+            end
+            mem.Free(k as void*)
+        end
+    end
+end
+
+func _list(text: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    if text.Len() > 0:
+        out = text.Split("\x1e")
+        mem.Free(text as void*)
+    end
+    ret out
+end
+
+func _plan_text(): str:
+    mut b := str.NewBuilder()
+    each s in _plan:
+        each c in s.characteristics:
+            if str.BufLen(b) > 0:
+                str.BufAppend(b, "\x1e")
+            end
+            str.BufAppend(b, s.uuid)
+            str.BufAppend(b, "\x1f")
+            str.BufAppend(b, c.uuid)
+            str.BufAppend(b, "\x1f")
+            str.BufAppendInt(b, c.properties as i64)
+        end
+    end
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+    ret _os_supported()
+end
+
+@en "AddService"
+@fa "افزودن سرویس"
+pub func AddService(service: ble.Service): bool:
+    if not ble.ValidUuid(
+        service.uuid
+    ) or _plan.Len() >= max_services or service.characteristics.Len() == 0:
+        ret false
+    end
+    if State() == ServerState.Running or State() == ServerState.Starting:
+        ret false
+    end
+    each s in _plan:
+        if ble.SameUuid(s.uuid, service.uuid):
+            ret false
+        end
+    end
+    allowed := ble.prop_read | ble.prop_write | ble.prop_write_no_response | ble.prop_notify | ble.prop_indicate
+    mut copy := ble.Service {}
+    each i, c in service.characteristics:
+        if not ble.ValidUuid(c.uuid) or c.properties == 0 or (c.properties & ~allowed) != 0:
+            ret false
+        end
+        repeat i in k:
+            if ble.SameUuid(service.characteristics[k].uuid, c.uuid):
+                ret false
+            end
+        end
+    end
+    copy.uuid = ble.FullUuid(service.uuid)
+    each c in service.characteristics:
+        copy.characteristics.Push(
+            ble.Characteristic { uuid = ble.FullUuid(c.uuid), properties = c.properties }
+        )
+    end
+    _plan.Push(copy)
+    ret true
+end
+
+@en "ClearServices"
+@fa "پاک کردن سرویس ها"
+pub func ClearServices(): bool:
+    if State() == ServerState.Running or State() == ServerState.Starting:
+        ret false
+    end
+    each s in _plan:
+        each c in s.characteristics:
+            _drop(c.uuid)
+        end
+        s.characteristics.Free()
+        _drop(s.uuid)
+    end
+    _plan.Clear()
+    ret true
+end
+
+@en "Start"
+@fa "آغاز"
+pub func Start(name: str): bool:
+    if _plan.Len() == 0 or State() == ServerState.Running or State() == ServerState.Starting:
+        ret false
+    end
+    _listen()
+    plan := _plan_text()
+    defer mem.Free(plan as void*)
+    if not _os_start(plan, name):
+        ret false
+    end
+    _restore()
+    ret true
+end
+
+@en "Stop"
+@fa "توقف"
+pub func Stop():
+    _os_stop()
+end
+
+@en "State"
+@fa "وضعیت"
+pub func State(): ServerState:
+    ret match _os_state():
+        1: ServerState.Starting end
+        2: ServerState.Running end
+        3: ServerState.Denied end
+        4: ServerState.Failed end
+        else: ServerState.Stopped end
+    end
+end
+
+@en "IsRunning"
+@fa "در حال اجرا است"
+pub func IsRunning(): bool:
+    ret State() == ServerState.Running
+end
+
+@en "SetValue"
+@fa "تنظیم مقدار"
+pub func SetValue(service: str, characteristic: str, data: Vector<u8>): bool:
+    if _property(service, characteristic) < 0 or data.Len() > ble.max_value:
+        ret false
+    end
+    s := ble.FullUuid(service)
+    c := ble.FullUuid(characteristic)
+    text := _hex(data)
+    defer _drop(s)
+    defer _drop(c)
+    defer mem.Free(text as void*)
+    _store(s, c, text)
+    now := State()
+    if now == ServerState.Running or now == ServerState.Starting:
+        ret _os_set_value(s, c, text)
+    end
+    ret true
+end
+
+@en "Notify"
+@fa "اعلان"
+pub func Notify(service: str, characteristic: str, data: Vector<u8>): bool:
+    ret _push("", service, characteristic, data)
+end
+
+@en "NotifyOne"
+@fa "اعلان به یکی"
+pub func NotifyOne(id: str, service: str, characteristic: str, data: Vector<u8>): bool:
+    ret id.Len() > 0 and _push(id, service, characteristic, data)
+end
+
+@en "Clients"
+@fa "وصل شده ها"
+pub func Clients(): Vector<str>:
+    ret _list(_os_clients())
+end
+
+@en "Subscribers"
+@fa "مشترک ها"
+pub func Subscribers(service: str, characteristic: str): Vector<str>:
+    s := ble.FullUuid(service)
+    c := ble.FullUuid(characteristic)
+    defer _drop(s)
+    defer _drop(c)
+    ret _list(_os_subscribers(s, c))
+end
+
+@en "Mtu"
+@fa "اندازه انتقال"
+pub func Mtu(id: str): int:
+    ret _os_mtu(id)
+end
+
+@en "DisconnectClient"
+@fa "قطع کردن گیرنده"
+pub func DisconnectClient(id: str): bool:
+    ret id.Len() > 0 and _os_disconnect(id)
+end
+
+@en "OnWrite"
+@fa "هنگام نوشتن"
+pub func OnWrite(hook: func (str, str, str, Vector<u8>)):
+    _on_write = hook
+end
+
+@en "OnClient"
+@fa "هنگام تغییر گیرنده"
+pub func OnClient(hook: func (str, bool)):
+    _on_client = hook
+end
+
+@en "OnSubscribe"
+@fa "هنگام اشتراک"
+pub func OnSubscribe(hook: func (str, str, str, bool)):
+    _on_subscribe = hook
+end

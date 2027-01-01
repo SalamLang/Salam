@@ -33,14 +33,22 @@ func _draw_grun(
     gr: typeset.GlyphRun,
     ox: f64,
     oy: f64,
-    col: paint.Color
+    col: paint.Color,
+    flat: bool = false
 ):
-    if _px_on:
-        _px_glyphs(l, gr, ox, oy, col)
+    mut font := typeset.FaceFont(_fc, gr.face)
+    if not typeset.FontValid(font):
         ret
     end
-    font := typeset.FaceFont(_fc, gr.face)
-    if not typeset.FontValid(font):
+    font.slant = gr.slant
+    if _px_on:
+        if not flat or font.color == 0:
+            _px_glyphs(l, gr, font, ox, oy, col)
+        end
+        ret
+    end
+    if font.color != 0:
+        _draw_color_run(cv, l, gr, font, ox, oy, col, flat)
         ret
     end
     sc := _e.scale
@@ -83,22 +91,19 @@ func _draw_grun_shadow(
         ret
     end
     if blur <= 0.0:
-        _draw_grun(cv, l, gr, ox + dx, oy + dy, col)
+        _draw_grun(cv, l, gr, ox + dx, oy + dy, col, true)
         ret
     end
     mut ch := paint.FilterChain {}
     ch.Add(paint.NewFilter(paint.FilterKind.Blur, blur * sc / 2.0))
     pad := gr.size + blur
-    _px_begin_filter_layer(cv,
-        _rect(
-            ox + gr.x + dx - pad,
-            oy + line.top + dy - pad,
-            gr.width + 2.0 * pad,
-            line.height + 2.0 * pad
-        ),
-        ch
-    )
-    _draw_grun(cv, l, gr, ox + dx, oy + dy, col)
+    _px_begin_filter_layer(cv, _rect(
+        ox + gr.x + dx - pad,
+        oy + line.top + dy - pad,
+        gr.width + 2.0 * pad,
+        line.height + 2.0 * pad
+    ), ch)
+    _draw_grun(cv, l, gr, ox + dx, oy + dy, col, true)
     _px_end_layer_filtered(cv, ch, 1.0)
     ch.Free()
 end
@@ -130,8 +135,11 @@ func _wavy(cv &: paint.Canvas, x0: f64, x1: f64, y: f64, th: f64, col: paint.Col
         up = not up
         x = nx
     end
-    _px_stroke_path(cv,
-        p, paint.Stroke { width = th, cap = paint.LineCap.Butt, join = paint.LineJoin.Round }, col
+    _px_stroke_path(
+        cv,
+        p,
+        paint.Stroke { width = th, cap = paint.LineCap.Butt, join = paint.LineJoin.Round },
+        col
     )
     p.Free()
 end
@@ -235,51 +243,6 @@ func _paint_decoration(
     end
 end
 
-func _inline_chain(el: int, owner: int, out &: Vector<int>):
-    mut n := el
-    until n >= 0 and n != owner:
-        out.Push(n)
-        n = _e.dom.nodes[n].parent
-    end
-end
-
-func _paint_inline_bgs(cv &: paint.Canvas, f: _Run, ox: f64, oy: f64):
-    l := f.lay
-    repeat l.lines.Len() in li:
-        line := l.lines[li]
-        mut k := line.run_start
-        until k < line.run_start + line.run_count:
-            gr := l.runs[k]
-            k++
-            if gr.span < 0 or gr.span >= f.span_el.Len():
-                continue
-            end
-            mut chain := Vector {} as Vector<int>
-            _inline_chain(f.span_el[gr.span], f.owner, chain)
-            mut ci := chain.Len() - 1
-            until ci >= 0:
-                n := chain[ci]
-                ci--
-                mut s := _e.cs[n]
-                if s.background.Len() == 0:
-                    continue
-                end
-                seg := _Box {
-                    x = ox + gr.x,
-                    y = oy + line.top,
-                    w = gr.width,
-                    h = line.height,
-                    shown = true
-                }
-                u := _e.us[n]
-                g := _geo(s, u.font, seg.w, seg.h)
-                _paint_background(cv, seg, g, s, u, _radii_of(g, seg))
-            end
-            chain.Free()
-        end
-    end
-end
-
 func _paint_selection(cv &: paint.Canvas, node: int, f: _Run, ox: f64, oy: f64):
     c := _e.ctl[node]
     if not c.focused or c.caret == c.anchor or _control_shows_placeholder(node) or
@@ -348,47 +311,10 @@ func _paint_caret(cv &: paint.Canvas, node: int, f: _Run, ox: f64, oy: f64):
     }, col)
 end
 
-func _paint_run(cv &: paint.Canvas, ri: int):
-    f := _e.runs[ri]
-    if not f.has_lay:
-        ret
-    end
+func _paint_run_text(
+    cv &: paint.Canvas, f &: _Run, group: int, ox: f64, oy: f64, tint: bool, tint_color: paint.Color
+):
     l := f.lay
-    ctl := f.control
-    if _px_on:
-        _px_ptext = f.para.text
-    end
-    mut ox := f.x
-    mut oy := f.y
-    mut pushed := false
-    if ctl:
-        c := _e.ctl[f.owner]
-        ox -= c.text_scroll
-        if _is_textarea(f.owner):
-            oy -= c.text_scroll_y
-        end
-        cb := _content_box(f.owner)
-        _px_push_clip(cv, _rect(cb.x - 1.0, cb.y, cb.w + 2.0, cb.h))
-        pushed = true
-        _paint_selection(cv, f.owner, f, ox, oy)
-    else:
-        _paint_inline_bgs(cv, f, ox, oy)
-    end
-    mut ph := false
-    mut phc := paint.Color {
-        r = 117,
-        g = 117,
-        b = 117,
-        a = 255
-    }
-    if ctl and _control_shows_placeholder(f.owner):
-        ph = true
-        mut pu := _e.us[f.owner]
-        ps := _state_style(f.owner, STATE_PLACEHOLDER, pu)
-        if (_e.dom.nodes[f.owner].smask & (1 << STATE_PLACEHOLDER)) != 0:
-            phc = _ucol(ps.color, pu.color)
-        end
-    end
     repeat l.lines.Len() in li:
         line := l.lines[li]
         mut k := line.run_start
@@ -399,7 +325,12 @@ func _paint_run(cv &: paint.Canvas, ri: int):
                 continue
             end
             el := f.span_el[gr.span]
-            _px_run_marks(el, gr, line, ox, oy, k == line.run_start + 1)
+            if group < 0:
+                _px_run_marks(el, gr, line, ox, oy, k == line.run_start + 1)
+            end
+            if gr.glyph_count == 0 or (f.grouped and _group_at(f, f.span_box[gr.span]) != group):
+                continue
+            end
             s := _e.cs[el]
             u := _e.us[el]
             mut si := s.text_shadow.Len() - 1
@@ -407,15 +338,52 @@ func _paint_run(cv &: paint.Canvas, ri: int):
                 _draw_grun_shadow(cv, l, gr, line, ox, oy, s.text_shadow[si], u)
                 si--
             end
-            col := ph ? phc : u.color
+            col := tint ? tint_color : u.color
             _draw_grun(cv, l, gr, ox, oy, col)
             _paint_decoration(cv, f.owner, el, gr, line, ox, oy)
         end
     end
-    if ctl:
-        _paint_caret(cv, f.owner, f, ox, oy)
+end
+
+func _paint_run(cv &: paint.Canvas, ri: int):
+    mut f := _e.runs[ri]
+    if not f.has_lay:
+        ret
     end
-    if pushed:
-        _px_pop_clip(cv)
+    if _px_on:
+        _px_ptext = f.para.text
     end
+    if not f.control:
+        _paint_run_part(cv, ri, -1, f.x, f.y)
+        ret
+    end
+    c := _e.ctl[f.owner]
+    ox := f.x - c.text_scroll
+    mut oy := f.y
+    if _is_textarea(f.owner):
+        oy -= c.text_scroll_y
+    end
+    cb := _content_box(f.owner)
+    _px_push_clip(cv, _rect(cb.x - 1.0, cb.y, cb.w + 2.0, cb.h))
+    _paint_selection(cv, f.owner, f, ox, oy)
+    mut ph := false
+    mut phc := paint.Color {
+        r = 117,
+        g = 117,
+        b = 117,
+        a = 255
+    }
+    if _control_shows_placeholder(f.owner):
+        ph = true
+        mut pu := _e.us[f.owner]
+        ps := _state_style(f.owner, STATE_PLACEHOLDER, pu)
+        if (_e.dom.nodes[f.owner].smask & (1 << STATE_PLACEHOLDER)) != 0:
+            phc = _ucol(ps.color, pu.color)
+        else _designed(f.owner):
+            phc = _look_color(f.owner, "muted-foreground", 1.0)
+        end
+    end
+    _paint_run_text(cv, f, -1, ox, oy, ph, phc)
+    _paint_caret(cv, f.owner, f, ox, oy)
+    _px_pop_clip(cv)
 end

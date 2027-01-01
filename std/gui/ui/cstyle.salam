@@ -145,6 +145,7 @@ func _ihash(s &: style.Style): i64:
     h = _hmix(h, s.break_words ? 1 : 0)
     h = _hmix(h, s.direction as i64)
     h = _hmix(h, s.white_space as i64)
+    h = _hmix(h, s.tab_size as i64)
     h = _hshadows(h, s.text_shadow)
     each f in s.font_features:
         h = _hstr(h, f)
@@ -241,6 +242,9 @@ func _inherit_fast(p &: style.Style, c &: style.Style):
     if c.white_space == _base_st.white_space:
         c.white_space = p.white_space
     end
+    if c.tab_size == _base_st.tab_size:
+        c.tab_size = p.tab_size
+    end
     if c.text_shadow.Len() == 0:
         c.text_shadow = p.text_shadow
     end
@@ -317,6 +321,18 @@ func _is_disabled(node: int): bool:
         ret false
     end
     k := _e.dom.nodes[node].k
+    if _e.dom.nodes[node].part:
+        if _flag(node, "data-disabled"):
+            ret true
+        end
+        up := _e.dom.nodes[node].parent
+        if _is_float_trigger(node) and up >= 0 and (_e.dom.nodes[up].kind == "select box" or _e.dom.nodes[up].kind == "combobox" or _e.dom.nodes[up].kind == "date picker") and _flag(up, "data-disabled"):
+            ret true
+        end
+        if _e.dom.nodes[node].kind == "calendar day" and _cal_off(node):
+            ret true
+        end
+    end
     if k == _K_BUTTON or k == _K_INPUT or k == _K_SELECT or k == _K_TEXTAREA or k == _K_OPTION or
         k == _K_FIELDSET:
         if _has_attr(_e.dom, node, "disabled"):
@@ -365,7 +381,7 @@ func _states_of(node: int): int:
     if c.hovered:
         m |= 1 << STATE_HOVER
     end
-    if c.focused:
+    if c.focused or _pick_marked(node):
         m |= 1 << STATE_FOCUS
     end
     if c.focused and c.focus_visible:
@@ -386,7 +402,7 @@ func _states_of(node: int): int:
     if _is_invalid(node):
         m |= 1 << STATE_INVALID
     end
-    if _has_attr(_e.dom, node, "open"):
+    if _has_attr(_e.dom, node, "open") or (_e.dom.nodes[node].part and _is_open(node)):
         m |= 1 << STATE_OPEN
     end
     ret m
@@ -401,6 +417,8 @@ func _apply_state(s &: style.Style, cur_node: _Node, st: int, u &: _Used):
                 _set_style(s, pr, p.values[j])
                 if pr == style.P_OUTLINE:
                     u.outline_set = true
+                else pr == style.P_DIRECTION:
+                    u.dir_set = s.direction != style.KW_AUTO
                 end
             end
         end
@@ -411,6 +429,8 @@ func _apply_state(s &: style.Style, cur_node: _Node, st: int, u &: _Used):
             _set_style(s, pr, cur_node.dval[k])
             if pr == style.P_OUTLINE:
                 u.outline_set = true
+            else pr == style.P_DIRECTION:
+                u.dir_set = s.direction != style.KW_AUTO
             end
         end
     end
@@ -491,11 +511,13 @@ func _target_style(node: int, u &: _Used): style.Style:
     if s.direction == style.KW_AUTO:
         s.direction = _auto_dir(node)
     end
+    u.outline_set = false
+    _design_style(node, s, u)
     _part_style(node, s)
     states := _states_of(node)
     mut c := _e.ctl.Ref(node)
     c.states = states
-    u.outline_set = false
+    u.dir_set = p >= 0 and _e.us[p].dir_set
     if cur_node.smask != 0:
         repeat _STATES in st:
             if st == STATE_PLACEHOLDER or st == STATE_SELECTION:
@@ -533,7 +555,11 @@ func _finish_used(node: int, s &: style.Style, u &: _Used):
     pc := p >= 0 ? _e.us[p].color : paint.Color { a = 255 }
     u.color = _ucol(s.color, pc)
     u.family = _families(s)
-    u.ihash = _hmix(_ihash(s), _e.dark ? 7 : 3)
+    u.ihash = _hmix(_ihash(s), (_e.dark ? 7 : 3) + (u.dir_set ? 16 : 0) + u.look * 32)
+    mark := _design_mark(node, _e.ctl[node].states)
+    if mark != (0 as i64):
+        u.ihash = _hmix(u.ihash, mark)
+    end
     u.fhash = _group_hash(s)
     u.phash = _hmix(_paint_hash(s), _e.dark ? 7 : 3)
 end
@@ -557,6 +583,7 @@ end
 func _style_all():
     t0 := time.MonoNanos()
     n := _e.dom.nodes.Len()
+    _sync_scheme()
     _e.cs.Clear()
     _e.us.Clear()
     repeat n:
@@ -588,6 +615,8 @@ func _restyle_tree(node: int):
     mut d := target
     _anim_apply(node, d)
     _finish_used(node, d, u)
+    paged := node == 0 and
+        (oldcs.layout_kind != d.layout_kind or oldcs.height.word != d.height.word)
     _e.cs[node] = d
     u.ver = _e.us[node].ver + 1
     _e.us[node] = u
@@ -595,6 +624,10 @@ func _restyle_tree(node: int):
     if u.ihash != old_i:
         each k in _e.dom.nodes[node].kids:
             _restyle_tree(k)
+        end
+    else paged:
+        each k in _e.dom.nodes[node].kids:
+            _e.restyled.Push(k)
         end
     end
 end
@@ -611,7 +644,7 @@ func _restyle_states():
             continue
         end
         if cur_node.smask > 1 or _is_control(i) or cur_node.k == _K_BUTTON or cur_node.k == _K_SUMMARY or
-            cur_node.k == _K_OPTION:
+            cur_node.k == _K_OPTION or cur_node.part or (_e.us[i].look > 0 and cur_node.k != _K_BOX):
             m := _states_of(i)
             if m != _e.ctl[i].states:
                 _restyle_tree(i)
@@ -620,8 +653,20 @@ func _restyle_states():
     end
 end
 
+func _sync_scheme():
+    if _e.dom.nodes.Len() == 0:
+        ret
+    end
+    named := _has_attr(_e.dom, 0, "data-design") and _attr(_e.dom, 0, "data-design") == "shadcn"
+    mut scheme := named ? _scheme_id(_attr(_e.dom, 0, "data-theme")) : 0
+    if _e.theme > 0:
+        scheme = _e.theme
+    end
+    _e.dark = scheme > 0 ? scheme == 2 : _e.sys_dark
+end
+
 func _scheme_changed():
-    _e.dark = not _e.dark
+    _e.sys_dark = not _e.sys_dark
     _style_all()
     _e.dirty_layout = true
     _e.full = true

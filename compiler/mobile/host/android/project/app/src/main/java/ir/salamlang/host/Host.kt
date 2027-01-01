@@ -681,7 +681,8 @@ object Host {
             "sms" -> listOf("android.permission.SEND_SMS")
             "ussd" -> listOf("android.permission.CALL_PHONE")
             "bluetooth" -> if (android.os.Build.VERSION.SDK_INT >= 31) {
-                listOf("android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT")
+                listOf("android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT") +
+                    listOf("android.permission.BLUETOOTH_ADVERTISE").filter { declared(it) }
             } else {
                 listOf("android.permission.ACCESS_FINE_LOCATION")
             }
@@ -691,6 +692,18 @@ object Host {
             "notifications" -> if (android.os.Build.VERSION.SDK_INT >= 33) listOf("android.permission.POST_NOTIFICATIONS") else emptyList()
             else -> emptyList()
         }
+
+    // Only apps that call device.bleserver or device.rfcomm have it in their manifest.
+    @Suppress("DEPRECATION")
+    private fun declared(perm: String): Boolean {
+        val a = activity ?: return false
+        return try {
+            val info = a.packageManager.getPackageInfo(a.packageName, android.content.pm.PackageManager.GET_PERMISSIONS)
+            info.requestedPermissions?.contains(perm) ?: false
+        } catch (e: android.content.pm.PackageManager.NameNotFoundException) {
+            false
+        }
+    }
 
     private fun asked(a: Activity): android.content.SharedPreferences = a.getSharedPreferences("salam_permissions", 0)
 

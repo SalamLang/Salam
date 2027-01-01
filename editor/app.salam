@@ -26,6 +26,7 @@ extern:
     func salam_js_call(obj: i64, method: str, a: str, b: str, c: str[2]): func (str, str) str
     func salam_js_call(obj: i64, method: str, a: str, b: str, c: str[3]): func (str, str, str) str
     func salam_js_call(obj: i64, method: str, a: i64): bool
+    func salam_js_call(obj: i64, method: str, state: i64, title: str, url: str): i64
     func salam_js_call(obj: i64, method: str, a: func ()): i64
     func salam_js_set_prop(obj: i64, name: str, value: func ())
     func salam_js_global(name: str): func () i64
@@ -49,6 +50,8 @@ mut g_lang := "en"
 mut g_mode := "app"
 mut g_theme_pref := "auto"
 mut g_autorun := true
+mut g_show_runs := false
+mut settings_open := false
 mut g_view := "run"
 mut g_example_id := "hello"
 mut g_share_hash := ""
@@ -68,6 +71,10 @@ mut el_preview := 0 as i64
 mut el_status := 0 as i64
 mut el_run_btn := 0 as i64
 mut el_autorun_btn := 0 as i64
+mut el_settings := 0 as i64
+mut el_settings_btn := 0 as i64
+mut el_settings_panel := 0 as i64
+mut el_show_runs_btn := 0 as i64
 mut el_theme_btn := 0 as i64
 mut el_dd_label := 0 as i64
 mut el_dd_list := 0 as i64
@@ -189,6 +196,10 @@ func T(key: str): str:
         "autorun":
             if g_lang == "fa": ret "اجرای خودکار" end
             ret "Auto-run"
+        end
+        "settings":
+            if g_lang == "fa": ret "تنظیمات" end
+            ret "Settings"
         end
         "editor":
             if g_lang == "fa": ret "ویرایشگر" end
@@ -1338,7 +1349,8 @@ end
 
 func render_runs():
     n := g_runs_ms.Len()
-    dom.SetBool(el_runsbox, "hidden", n == 0 or g_view != "run")
+    shown := g_show_runs and n > 0 and g_view == "run"
+    dom.SetBool(el_runsbox, "hidden", shown == false)
     if n == 0: ret end
     mut top := 1
     mut lo := g_runs_ms.Get(0)
@@ -1377,7 +1389,7 @@ func render_runs():
 end
 
 func record_run(ms: int, failed: bool):
-    if ms < 0: ret end
+    if ms < 0 or g_show_runs == false: ret end
     mut ms_keep := Vector {} as Vector<int>
     mut bad_keep := Vector {} as Vector<bool>
     mut i := g_runs_ms.Len() >= RUN_KEEP ? g_runs_ms.Len() - RUN_KEEP +
@@ -2333,6 +2345,25 @@ func show_fresh(src: str, force: bool):
     show_result(g_view, src, force)
 end
 
+func job_message(id: int, src: str): i64:
+    obj_ctor := salam_js_global("Object")
+    msg := obj_ctor()
+    dom.SetNum(msg, "id", id as f64)
+    dom.SetStr(msg, "src", src)
+    dom.SetStr(msg, "lang", g_lang)
+    dom.SetStr(msg, "mode", g_mode)
+    dom.SetStr(msg, "stdin", g_stdin)
+    dom.SetProp(msg, "files", files_object())
+    ret msg
+end
+
+func prime_worker():
+    msg := job_message(0, main_src())
+    dom.SetBool(msg, "prime", true)
+    dom.SetStr(msg, "live", "")
+    _p := salam_js_call(g_worker, "postMessage", msg)
+end
+
 func post_job(src: str, base: str, force: bool):
     g_job_id++
     g_job_busy = true
@@ -2340,15 +2371,8 @@ func post_job(src: str, base: str, force: bool):
     g_job_base = base
     g_job_mode = g_mode
     g_job_force = force
-    obj_ctor := salam_js_global("Object")
-    msg := obj_ctor()
     g_job_t0 = dom.Now()
-    dom.SetNum(msg, "id", g_job_id as f64)
-    dom.SetStr(msg, "src", src)
-    dom.SetStr(msg, "lang", g_lang)
-    dom.SetStr(msg, "mode", g_mode)
-    dom.SetStr(msg, "stdin", g_stdin)
-    dom.SetProp(msg, "files", files_object())
+    msg := job_message(g_job_id, src)
     dom.SetStr(msg, "live", live_ready() ? g_live_session : "")
     _p := salam_js_call(g_worker, "postMessage", msg)
     job_timer = dom.SetTimeout((): ret fail_worker("compiler_slow") end, JOB_LIMIT_MS)
@@ -2552,6 +2576,7 @@ func on_worker_message(gen: int, ev: i64):
         dom.ClearTimeout(boot_timer)
         g_worker_state = WORKER_READY
         if g_job_busy == false: run_waiting() end
+        if g_job_busy == false: prime_worker() end
     else kind == "crash":
         fail_worker("compiler_crashed")
     else g_job_busy and kind == "input" and dom.GetNum(data, "id") == (g_job_id as f64):
@@ -2725,6 +2750,7 @@ func apply_mode(next: str):
     render_tabs()
     apply_view()
     dom.StoreSetStr("salam_mode", g_mode)
+    write_url(true)
 end
 
 func localize_ui():
@@ -2747,6 +2773,10 @@ func localize_ui():
     dom.SetText(query("#mode-seg .seg-btn[data-value=\"layout\"]"), T("mode_layout"))
     dom.SetText(query("#run span[data-view=\"run\"]"), T("run"))
     dom.SetText(query("#autorun span[data-view=\"autorun\"]"), T("autorun"))
+    dom.SetText(query("#settings-btn span[data-view=\"settings\"]"), T("settings"))
+    dom.SetAttr(el_settings_btn, "title", T("settings"))
+    dom.SetText(query("#show-runs span[data-view=\"show-runs\"]"), T("runs"))
+    dom.SetAttr(el_show_runs_btn, "title", T("runs"))
     dom.SetText(query(".editor-pane span[data-view=\"editor\"]"), T("editor"))
     dom.SetText(query("#copy-code .icon-btn-lbl"), T("copy"))
     dom.SetText(query("#share-code .icon-btn-lbl"), T("share"))
@@ -2798,6 +2828,7 @@ func apply_lang(next: str):
     apply_theme()
     rebuild_dropdown()
     dom.StoreSetStr("salam_lang", g_lang)
+    write_url(true)
     if g_wasm_ready:
         set_status("ready", "ok")
     else g_wasm_error != "":
@@ -2807,6 +2838,15 @@ func apply_lang(next: str):
     end
     save_code_state()
     schedule_run()
+end
+
+func example_for_mode(id: str, mode: str): str:
+    idx := find_example(id)
+    if idx < 0 or examples_data.EXAMPLES[idx].mode == mode: ret id end
+    repeat ex_count() in i:
+        if examples_data.EXAMPLES[i].mode == mode: ret examples_data.EXAMPLES[i].id end
+    end
+    ret id
 end
 
 func select_example(id: str):
@@ -2969,7 +3009,18 @@ func on_dd_button_keydown(ev: i64):
     end
 end
 
+func set_settings(open: bool):
+    settings_open = open
+    dom.SetBool(el_settings_panel, "hidden", open == false)
+    dom.SetAttr(el_settings_btn, "aria-expanded", open ? "true" : "false")
+end
+
 func on_document_keydown(ev: i64):
+    if dom.EventKey(ev) == "Escape" and settings_open:
+        set_settings(false)
+        dom.Call0(el_settings_btn, "focus")
+        ret
+    end
     if dom.EventKey(ev) == "Escape" and menu_open:
         set_menu(false)
         dom.Call0(el_menu_toggle, "focus")
@@ -2998,8 +3049,11 @@ func set_dropdown(open: bool):
 end
 
 func on_document_click(ev: i64):
-    if dd_open == false: ret end
     target := dom.EventTarget(ev)
+    if settings_open and salam_js_call(el_settings, "contains", target) == false:
+        set_settings(false)
+    end
+    if dd_open == false: ret end
     inside := salam_js_call(el_dropdown, "contains", target)
     if inside == false: set_dropdown(false) end
 end
@@ -3012,7 +3066,10 @@ func set_menu(open: bool):
         dom.RemoveClass(el_body, "menu-open")
     end
     dom.SetAttr(el_menu_toggle, "aria-expanded", open ? "true" : "false")
-    if open == false: set_dropdown(false) end
+    if open == false:
+        set_dropdown(false)
+        set_settings(false)
+    end
 end
 
 func set_autorun(enabled: bool):
@@ -3025,6 +3082,18 @@ func set_autorun(enabled: bool):
     dom.SetAttr(el_autorun_btn, "aria-pressed", enabled ? "true" : "false")
     dom.StoreSetStr("salam_autorun", enabled ? "1" : "0")
     if enabled and g_wasm_ready: run() end
+end
+
+func set_show_runs(enabled: bool):
+    g_show_runs = enabled
+    if enabled:
+        dom.AddClass(el_show_runs_btn, "on")
+    else:
+        dom.RemoveClass(el_show_runs_btn, "on")
+    end
+    dom.SetAttr(el_show_runs_btn, "aria-pressed", enabled ? "true" : "false")
+    dom.StoreSetStr("salam_show_runs", enabled ? "1" : "0")
+    render_runs()
 end
 
 func copy_text(text: str):
@@ -3277,6 +3346,8 @@ func on_scrim_click(): set_menu(false) end
 func on_dd_button_click(): set_dropdown(dd_open == false) end
 func on_theme_click(): cycle_theme() end
 func on_autorun_click(): set_autorun(g_autorun == false) end
+func on_settings_click(): set_settings(settings_open == false) end
+func on_show_runs_click(): set_show_runs(g_show_runs == false) end
 
 func on_run_click():
     if g_view != "run":
@@ -3307,7 +3378,8 @@ func on_share_click():
     flash_copied(el_share_code, lbl)
     g_share_code = dom.GetValue(el_code)
     g_share_hash = snippet.Body(link.Substr(base.Len(), link.Len() - base.Len()))
-    dom.CallS1(loc, "replace", link)
+    here := dom.GetStr(loc, "pathname") + dom.GetStr(loc, "search")
+    dom.CallS1(loc, "replace", here + "#" + g_share_hash)
 end
 
 func forget_share_hash():
@@ -3676,6 +3748,8 @@ func wire_events():
     dom.OnEventE(dom.Document(), "keydown", (ev: i64): ret on_document_keydown(ev) end)
     dom.OnEvent(el_theme_btn, "click", (): ret on_theme_click() end)
     dom.OnEvent(el_autorun_btn, "click", (): ret on_autorun_click() end)
+    dom.OnEvent(el_settings_btn, "click", (): ret on_settings_click() end)
+    dom.OnEvent(el_show_runs_btn, "click", (): ret on_show_runs_click() end)
     dom.OnEvent(el_run_btn, "click", (): ret on_run_click() end)
     dom.OnEvent(el_copy_code, "click", (): ret on_copy_code_click() end)
     dom.OnEvent(el_copy_out, "click", (): ret on_copy_out_click() end)
@@ -3738,10 +3812,30 @@ func read_hash(): str:
     ret snippet.Body(dom.GetStr(loc, "hash"))
 end
 
-func clear_hash():
+func url_query(): str:
     loc := dom.GetProp(dom.Window(), "location")
-    dom.SetStr(loc, "hash", "")
+    search := dom.GetStr(loc, "search")
+    if search.Len() == 0: ret "" end
+    ret search.Substr(1, search.Len() - 1)
 end
+
+func write_url(keep_hash: bool):
+    loc := dom.GetProp(dom.Window(), "location")
+    mut url := dom.GetStr(loc, "pathname") + "?lang=" + g_lang + "&mode=" + snippet.ModeName(g_mode)
+    query_text := url_query()
+    if query_text.Len() > 0:
+        parts := str.Split(query_text, "&")
+        repeat parts.Len() in i:
+            part := parts.Get(i)
+            if not part.StartsWith("lang=") and not part.StartsWith("mode="): url += "&" + part end
+        end
+    end
+    if keep_hash: url += dom.GetStr(loc, "hash") end
+    past := dom.GetProp(dom.Window(), "history")
+    _r := salam_js_call(past, "replaceState", 0 as i64, "", url)
+end
+
+func clear_hash(): write_url(false) end
 
 func on_hash_change():
     h := read_hash()
@@ -3754,8 +3848,8 @@ func on_hash_change():
     l := snippet.Param(h, "lang")
     if snippet.ValidLang(l) and l != g_lang: apply_lang(l) end
     g_example_id = "custom"
-    m := snippet.Param(h, "mode")
-    if snippet.ValidMode(m) and m != g_mode: apply_mode(m) end
+    m := snippet.ModeFrom(snippet.Param(h, "mode"))
+    if m != "" and m != g_mode: apply_mode(m) end
     if g_view != "run":
         g_view = "run"
         apply_view()
@@ -3809,6 +3903,12 @@ func Init():
     dom.OnEvent(el_errfix, "click", (): ret apply_fix() end)
     el_run_btn = by_id("run")
     el_autorun_btn = by_id("autorun")
+    el_settings = by_id("settings")
+    el_settings_btn = by_id("settings-btn")
+    el_settings_panel = by_id("settings-panel")
+    el_show_runs_btn = by_id("show-runs")
+    dom.SetAttr(el_settings_btn, "aria-controls", "settings-panel")
+    dom.SetAttr(el_settings_btn, "aria-expanded", "false")
     el_theme_btn = by_id("theme")
     el_dd_label = by_id("dd-label")
     el_dd_list = by_id("dd-list")
@@ -3833,6 +3933,7 @@ func Init():
     if saved_lang != "": g_lang = saved_lang end
     saved_autorun := dom.StoreGetStr("salam_autorun")
     if saved_autorun == "0": g_autorun = false end
+    g_show_runs = dom.StoreGetStr("salam_show_runs") == "1"
     saved_mode := dom.StoreGetStr("salam_mode")
     if saved_mode != "": g_mode = saved_mode end
     saved_view := dom.StoreGetStr("salam_view")
@@ -3843,15 +3944,26 @@ func Init():
     mut saved_code := dom.StoreGetStr("salam_code")
     frag := read_hash()
     shared := snippet.Fits(frag) ? snippet.Code(frag) : ""
-    shared_lang := snippet.Param(frag, "lang")
+    mut shared_lang := snippet.Param(frag, "lang")
+    if not snippet.ValidLang(shared_lang): shared_lang = snippet.Param(url_query(), "lang") end
+    mut asked_mode := snippet.ModeFrom(snippet.Param(frag, "mode"))
+    if asked_mode == "": asked_mode = snippet.ModeFrom(snippet.Param(url_query(), "mode")) end
+    shown_lang := str.Clone(g_lang)
     if snippet.ValidLang(shared_lang): g_lang = shared_lang end
+    if str.Len(shared) == 0 and snippet.ValidLang(shared_lang):
+        if shown_lang != shared_lang: g_pending_translate = str.Clone(shared_lang) end
+        dom.StoreSetStr("salam_lang", g_lang)
+    end
+    if str.Len(shared) == 0 and asked_mode != "":
+        g_mode = str.Clone(asked_mode)
+        g_example_id = example_for_mode(g_example_id, asked_mode)
+    end
     if str.Len(shared) > 0:
         saved_code = shared
         g_example_id = "custom"
         g_view = "run"
         g_force_run = true
-        shared_mode := snippet.Param(frag, "mode")
-        if snippet.ValidMode(shared_mode): g_mode = shared_mode end
+        if asked_mode != "": g_mode = str.Clone(asked_mode) end
         clear_hash()
         ws := snippet.Workspace(frag)
         if ws.Len() >= 4: load_workspace(ws) end
@@ -3890,6 +4002,7 @@ func Init():
     if g_force_run: save_code_state() end
     apply_mode(g_mode)
     set_autorun(g_autorun)
+    set_show_runs(g_show_runs)
     render_highlight()
     rebuild_dropdown()
     wire_events()

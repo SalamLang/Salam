@@ -80,10 +80,15 @@ for spec in aarch64:aarch64-linux-android:aarch64-linux-android:arm64-v8a \
     CC=$LLVM/bin/${cc}$API-clang
     xf=
     [ "$arch" != i686 ] || xf=-mstackrealign
+    # Hidden functions in their own sections, so the linker leaves out the
+    # device features an app does not call. JNI entry points stay exported.
+    small="-ffunction-sections -fdata-sections -fvisibility=hidden"
     hostapi=21
     case $arch in arm | i686) hostapi=14 ;; esac
-    "$CC" --target="${cc}$hostapi" -O2 -fPIC $xf -Dsalam_app_main=main -c "$MOBILE/host/android/salam_host.c" -o "$host/salam_host.o"
-    "$CC" --target="${cc}$hostapi" -O2 -fPIC $xf -c "$MOBILE/host/common/salam_host_common.c" -o "$host/salam_host_common.o"
+    # shellcheck disable=SC2086
+    "$CC" --target="${cc}$hostapi" -O2 -fPIC $xf $small -Dsalam_app_main=main -c "$MOBILE/host/android/salam_host.c" -o "$host/salam_host.o"
+    # shellcheck disable=SC2086
+    "$CC" --target="${cc}$hostapi" -O2 -fPIC $xf $small -c "$MOBILE/host/common/salam_host_common.c" -o "$host/salam_host_common.o"
     case $arch in
     arm | i686)
         "$CC" --target="${cc}14" -O2 -fPIC $xf -c "$MOBILE/host/android/salam_compat.c" -o "$host/salam_compat.o"
@@ -119,7 +124,7 @@ for spec in aarch64:aarch64-linux-android:aarch64-linux-android:arm64-v8a \
             ;;
         esac
         # shellcheck disable=SC2086
-        "$CC" --target="${cc}$floor" -O2 -fPIC -w $xf $SQLITE_CFLAGS -c "$SQLITE_DIR/sqlite3.c" -o "$OUT/work/sqlite3.o"
+        "$CC" --target="${cc}$floor" -O2 -fPIC -w $xf -ffunction-sections -fdata-sections $SQLITE_CFLAGS -c "$SQLITE_DIR/sqlite3.c" -o "$OUT/work/sqlite3.o"
         lib=$OUT/sysroot/usr/lib/$tri
         {
             for so in libc.so libm.so libdl.so liblog.so; do

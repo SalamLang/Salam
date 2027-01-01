@@ -190,4 +190,6 @@ compiler/mobile/host/ios/feature_<name>.m
 | transfer | 260 to 269 |
 | authsession | 270 to 279 |
 | telephony | 280 to 289 |
+| bleserver | 290 to 299 |
+| rfcomm | 300 to 309 |
 | next feature | take the next free block of ten and add it here |

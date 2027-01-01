@@ -97,13 +97,38 @@ subtree, set a custom property on the element with the `style` attribute
 
 Limits: the button group joins (`div[data-slot="button-group"]` rules) are not
 scoped, and a selector with two `:where()` parts is gated on its first part
-only. The native UI (`--ui=native`, Android, iOS) has no design system, so
-`design` and `theme` are accepted there and change nothing.
+only.
+
+## Native UI
+
+Native windows, Android and iOS read the same `design`, `theme` and `palette`.
+The rules live in `std/gui/ui/partsheet.salam`: a short sheet with the looks of
+every part, matched by `std/gui/ui/design.salam` and written to follow the CSS
+of `std/layoutgen`. The behaviour of the parts (menus, tabs, dialogs, focus) is
+in `std/gui/ui/partevents.salam`. The colours come from `gui.palette`, which
+the web side uses too. When a part changes on one side, change the other.
+
+Resizable panels, the slider with two thumbs, vertical sliders, the one-time
+code input and toasts work natively too, with the mouse, touch and the keyboard.
+A page without a `toaster` gets one at the bottom right for its first toast, as
+on the web. Swipe a toast sideways to dismiss it; it waits while the pointer is
+on it. Not the same as on the web: the names of a code input or a two-thumb
+slider do not add form fields, the value of `ds-change` is text such as `20,70`,
+and there is no `salamToast()` function, only `toast` attributes.
+
+The command palette, combo box, calendar, date picker and chart work natively
+too. A native chart keeps its tooltip inside the plot, where the web page lets
+it stick out. Month names and dates are written in Persian on Persian pages and
+in English on all others.
+
+A default design from `design.toml` or `salam.toml` is read when the program is
+built, with its own palettes and tokens, as on the web. Changing it needs a new
+build.
 
 ## Fonts
 
 Tokens `font-sans` and `font-mono` set the families. `font-url` is a space
-separated list of stylesheet URLs (Google Fonts style) and becomes `<link>`
+separated list of style sheet URLs (Google Fonts style) and becomes `<link>`
 tags, with a preconnect for fonts.googleapis.com. `font-face` lists own files
 as `Family url [weight] [italic]`, comma separated (`+` in the family stands
 for a space) and becomes `@font-face` rules. They apply even with
@@ -141,7 +166,7 @@ dark-primary = "oklch(0.7 0.15 260)"
 ```
 
 In `design.toml` the prefix is dropped: `[tokens]`, `[palette.brand]`, root keys.
-A palette table starts from the built in palette named by `base` (default
+A palette table starts from the built-in palette named by `base` (default
 `neutral`); every other key is a token, `dark-` or `light-` in front for one
 side. A page then says `palette = "brand"`. A config `theme` of `light` or
 `dark` sets the page color scheme when the page has no `theme`.
@@ -165,7 +190,7 @@ style written on the element always wins.
 
 Colors are CSS variables written once with `light-dark()`, so one block serves
 light, dark and auto. Put `theme = "dark"` (or the class `dark`, or `data-theme`)
-on any element to theme its subtree. Components never hard code a color: they
+on any element to theme its subtree. Components never hardcode a color: they
 read the variables, so `design tokens` restyles everything at once.
 
 Variants are one word attributes: `variant = "outline"`, `size = "sm"`. Write

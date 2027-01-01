@@ -163,16 +163,22 @@ measured with the NDK 30.0.16248370, sizes in bytes:
 
 | arm64-v8a build | libsalamapp.so | APK |
 | --- | --- | --- |
-| `-O2`, symbols kept (`--no-strip`) | 3,071,528 | 1,773,523 |
-| `-O2`, stripped (release default) | 2,656,688 | 1,683,704 |
-| `--size` (`-Oz`, `--icf=all`, stripped) | 2,443,376 | 1,552,112 |
+| `-O2`, symbols kept (`--no-strip`) | 1,595,000 | 866,980 |
+| `-O2`, stripped (release default) | 1,364,136 | 812,604 |
+| `--size` (`-Oz`, `--icf=all`, stripped) | 1,010,376 | 654,016 |
 
-`--size` makes this APK about 8 percent smaller than the default. With `--abi all`
-and `--size` one APK holds all three libraries and is 3,354,466 bytes; with
-`--split` the APKs are 1,552,112 (arm64-v8a), 1,558,420 (armeabi-v7a) and
-1,553,156 (x86_64) bytes. Build with `--keep`
+`--size` makes this APK about 20 percent smaller than the default. With `--abi all`,
+`--size` and `--split` the APKs are 654,016 (arm64-v8a), 665,482 (armeabi-v7a) and
+635,493 (x86_64) bytes. Build with `--keep`
 to see what a library was built for:
 `file out/project/app/src/main/jniLibs/x86_64/libsalamapp.so`.
+
+What an app does not use stays out of it. The library exports only its JNI
+functions, so the linker drops device code the program never calls. The Java side
+comes in two sizes, `classes.dex` and the smaller `core/classes.dex`; the build
+takes the small one when the library names no class of an optional device feature
+(camera, Bluetooth, NFC, sensors and so on). A one-file page with no image also
+leaves out the image decoders.
 
 ## Version, identity and salam.toml
 
@@ -183,7 +189,7 @@ to see what a library was built for:
 | `--min-sdk 26` / `--min-ios 16.0` | `minSdk` (24 by default, 14 or more: Android 4.0 and later) | `MinimumOSVersion` and the compile target (15.0 by default, 12.0 or more) |
 | `--target-sdk 35` | `targetSdk` | |
 | `--tv` (`tv = true` under `[android]`) | Android TV launcher entry, no touchscreen needed, the icon as banner | |
-| `--orientation portrait\|landscape\|auto` | `screenOrientation` | supported orientations |
+| `--orientation portrait\|landscape\|auto` | `screenOrientation` (landscape turns to either side) | supported orientations |
 | `--category productivity` | `appCategory` (game, social, productivity, music, video, photo, news, maps) | `LSApplicationCategoryType` (also utilities, education, finance, health, lifestyle, travel, weather, business, entertainment, sports, books, food, reference) |
 
 ### TV remotes
@@ -254,6 +260,13 @@ adb shell "am start -n app.example.app/ir.salamlang.host.SalamActivity --es sala
 ```
 
 Quote the whole script for the device shell, since `;` ends a command there.
+
+A touch the system takes away (a back gesture, a call, a system dialog) arrives
+as `pointercancel`. An element with `touch action = "none"` gets every finger as
+`pointerdown`, `pointermove`, `pointerup` and `pointercancel` instead of a
+scroll, with the finger number in `ui.CurrentEvent().pointer` and the position
+inside the element in `local_x` and `local_y`. Drop what was being dragged on
+`pointercancel`, as no `pointerup` follows it.
 Without the extra the host reads the system property `debug.salam.script`
 (`adb shell setprop debug.salam.script 'tap 100,200'`, 91 characters at most)
 and then the file `files/salam-script` in the app directory
@@ -565,8 +578,26 @@ A panic or a fatal signal (SIGSEGV, SIGABRT and the like) writes the panic
 message, the signal and a backtrace of the crashing thread to logcat (tag
 `salam`) or NSLog, and to `crash.txt` in the app files folder (`Documents` on
 iOS). The next launch shows the text in a dialog, logs it and moves the file to
-`crash.last.txt`. Frames show the nearest exported symbol, so a private
-function appears under a neighbour. On iOS SIGTERM flushes the output and exits.
+`crash.last.txt`. On iOS a frame shows the nearest exported symbol, so a private
+function appears under a neighbour, and SIGTERM flushes the output and exits.
+
+On Android a debug build without `--size`, or any build with `--no-strip`, names
+every function. A stripped build prints addresses only. Build it with `--keep`
+and the library with its symbols stays in `out/work/<abi>/libsalamapp.so`; look
+an address up with the NDK's
+`llvm-symbolizer --obj=out/work/arm64-v8a/libsalamapp.so 0x1234`. Keep that file
+for every version you publish: another build has other addresses.
+
+## Memory, processor and frames
+
+The usual Android tools see a Salam app like any other native app. The library of the app is
+`libsalamapp.so`, and `ID` is the package name given with `--id`.
+
+- Memory: `adb shell dumpsys meminfo ID`. Canvases, images and Salam values are under `Native Heap`.
+- Processor: a debug build (without `--release`) can be sampled with `simpleperf` from the NDK,
+  for example `simpleperf record --app ID -g --duration 10`.
+- Time of a frame: read `time.MonoMillis()` at the start and the end of your drawing function. At
+  60 frames per second a frame has about 16 ms.
 
 ## What works
 
@@ -645,16 +676,19 @@ function appears under a neighbour. On iOS SIGTERM flushes the output and exits.
 
 - Back goes to the page router first and closes the app at the root.
 - Pause, resume and low memory hooks (`ui.OnPause` and friends), rotation, dark
-  mode.
+  mode. In the browser `OnPause` and `OnResume` follow the visible state of the
+  tab.
 - Standard library: files, threads, timers, sqlite, DNS, http and https,
   clipboard and opening links.
 - Device features through `gui.device` (same calls on every platform, false
   or empty where a system has no such feature): `device.Share(text, url)`
   opens the share sheet, `device.Haptic(kind)` and `device.Vibrate(ms)` give
   feedback (the build adds the `VIBRATE` permission only when you call
-  `Vibrate`). `device.CheckPermission` and `device.RequestPermission` handle
+  `Vibrate`). The `device.soundfx` package plays the short sounds of a game,
+  up to 32 at once with little delay. `device.CheckPermission` and `device.RequestPermission` handle
   runtime permissions; declare them with `--permission camera` (also
-  `microphone`, `location`, `notifications`, `contacts`, `bluetooth`) when you build, and call
+  `microphone`, `location`, `notifications`, `contacts`, `bluetooth`, or any Android
+  name such as `android.permission.NFC`) when you build, and call
   `device.OnChange` to react when the dialog closes. `device.ShowNotification`,
   `device.ScheduleNotification` and `device.CancelNotification` post local
   notifications (the build declares `POST_NOTIFICATIONS` when you use them).
@@ -702,6 +736,9 @@ function appears under a neighbour. On iOS SIGTERM flushes the output and exits.
   `device.Contacts` reads names, phone numbers and email addresses, and
   `device.BluetoothStatus`, `device.ScanBluetooth` and `device.BluetoothDevices`
   find Bluetooth Low Energy devices nearby; `device.ble` connects to them.
+  `device.bleserver` turns the phone itself into a device others connect to, so
+  two phones can talk without internet, and `device.rfcomm` opens Classic
+  Bluetooth links on Android.
   The build declares what these need when you call them.
   `device.CanAuthenticate`, `device.Authenticate` and `device.AuthStatus` show
   the fingerprint or face prompt (Android 10 and newer, and iOS); the build

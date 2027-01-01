@@ -1,0 +1,249 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import math
+import gui.paint
+import gui.typeset
+import gui.window
+
+const _DR_WIDE := 300.0
+const _DR_HIGH := 150.0
+const _DR_MAX := 8192
+
+@en "TextAnchor"
+@fa "تکیه‌گاه‌متن"
+pub enum TextAnchor:
+    @en "Top"
+    @fa "بالا"
+    Top, @en "Middle"
+    @fa "میانه"
+    Middle, @en "Baseline"
+    @fa "خط کرسی"
+    Baseline
+end
+
+@en "TextLook"
+@fa "ظاهر‌متن"
+pub struct TextLook:
+    @en "size"
+    @fa "اندازه"
+    pub size: f64 = 16.0
+    @en "color"
+    @fa "رنگ"
+    pub color: paint.Color = paint.Color { r = 0, g = 0, b = 0, a = 255 }
+    @en "families"
+    @fa "خانواده ها"
+    pub families: str = "sans-serif"
+    @en "weight"
+    @fa "وزن"
+    pub weight: int = 400
+    @en "italic"
+    @fa "کج"
+    pub italic: bool = false
+    @en "align"
+    @fa "تراز"
+    pub align: typeset.TextAlign = typeset.TextAlign.Left
+    @en "anchor"
+    @fa "تکیه گاه"
+    pub anchor: TextAnchor = TextAnchor.Top
+    @en "max_width"
+    @fa "بیشینه پهنا"
+    pub max_width: f64 = 0.0
+end
+
+func _dr_reset(cv &: paint.Canvas):
+    until cv.state.clips.Len() >= 5:
+        cv.PopClip()
+    end
+    until cv.state.xforms.Len() >= 6:
+        cv.PopTransform()
+    end
+end
+
+func _dr_pixels(length: f64, scale: f64): int:
+    ret math.MinI(_DR_MAX, math.MaxI(1, math.Round(length * scale) as int))
+end
+
+func _dr_start(node: int): paint.Canvas:
+    if node < 0 or _e.dom.nodes[node].kind != "canvas":
+        ret paint.Canvas {}
+    end
+    c := _content_box(node)
+    unit := _e.scale > 0.0 ? _e.scale : 1.0
+    w := _dr_pixels(c.w > 0.0 ? c.w : _DR_WIDE, unit)
+    h := _dr_pixels(c.h > 0.0 ? c.h : _DR_HIGH, unit)
+    mut at := _sf_find(node)
+    if at < 0:
+        _e.surfaces.Push(_Surface { uid = _e.ctl[node].uid })
+        at = _e.surfaces.Len() - 1
+    end
+    s := _e.surfaces.Ref(at)
+    if s.canvas.width != w or s.canvas.height != h or s.unit != unit:
+        if s.canvas.width != w or s.canvas.height != h:
+            if not _sf_resize(at, w, h):
+                ret paint.Canvas {}
+            end
+        end
+        mut sized := _e.surfaces.Ref(at)
+        sized.unit = unit
+        sized.fresh = true
+        _sf_measure(node)
+    end
+    mut cv := _e.surfaces[at].canvas
+    _dr_reset(cv)
+    cv.PushTransform(paint.Scaling(unit, unit))
+    ret cv
+end
+
+func _dr_finish(node: int, canvas: paint.Canvas, changed: paint.Rect, whole: bool): bool:
+    at := _sf_find(node)
+    if at < 0 or canvas.pixels == null or canvas.pixels != _e.surfaces[at].canvas.pixels:
+        ret false
+    end
+    mut cv := canvas
+    _dr_reset(cv)
+    mut s := _e.surfaces.Ref(at)
+    s.canvas = cv
+    if whole or s.fresh or _in_xf(node):
+        _sf_seq++
+        s.seq = _sf_seq
+        s.fresh = false
+    else:
+        c := _content_box(node)
+        x0 := math.Max(c.x, c.x + changed.x)
+        y0 := math.Max(c.y, c.y + changed.y)
+        x1 := math.Min(c.x + c.w, c.x + changed.x + changed.width)
+        y1 := math.Min(c.y + c.h, c.y + changed.y + changed.height)
+        _damage_rect(
+            (math.Floor(x0 * _e.scale) as int) - 1,
+            (math.Floor(y0 * _e.scale) as int) - 1,
+            (math.Ceil(x1 * _e.scale) as int) + 1,
+            (math.Ceil(y1 * _e.scale) as int) + 1
+        )
+    end
+    _sf_wake()
+    ret true
+end
+
+func _dr_layout(text: str, look: TextLook, p &: typeset.Paragraph): typeset.TextLayout:
+    _ensure_fonts()
+    _ensure_gcache()
+    mut spans := Vector {} as Vector<typeset.TextSpan>
+    spans.Push(typeset.TextSpan {
+        text = text,
+        families = look.families,
+        size = look.size,
+        weight = look.weight,
+        italic = look.italic
+    })
+    p = typeset.NewParagraph(
+        _fc,
+        spans,
+        typeset.ParagraphStyle { align = look.max_width > 0.0 ? look.align : typeset.TextAlign.Left }
+    )
+    l := typeset.LayoutParagraph(p, _fc, look.max_width)
+    spans.Free()
+    ret l
+end
+
+func _dr_shift(look: TextLook, width: f64, height: f64, baseline: f64, dx &: f64, dy &: f64):
+    wide := look.max_width > 0.0 ? look.max_width : width
+    dx = match look.align:
+        typeset.TextAlign.Center: -wide / 2.0 end
+        typeset.TextAlign.Right, typeset.TextAlign.End: -wide end
+        else: 0.0 end
+    end
+    dy = match look.anchor:
+        TextAnchor.Middle: -height / 2.0 end
+        TextAnchor.Baseline: -baseline end
+        else: 0.0 end
+    end
+end
+
+@en "MeasureText"
+@fa "اندازه گیری متن"
+pub func MeasureText(text: str, look: TextLook): paint.Rect:
+    if text.Len() == 0 or look.size <= 0.0:
+        ret paint.Rect {}
+    end
+    if _web_live():
+        ret _web_text_size(text, look)
+    end
+    mut p := typeset.Paragraph {}
+    mut l := _dr_layout(text, look, p)
+    mut dx := 0.0
+    mut dy := 0.0
+    _dr_shift(look, l.width, l.height, l.lines.Len() > 0 ? l.lines[0].baseline : 0.0, dx, dy)
+    out := paint.Rect {
+        x = dx,
+        y = dy,
+        width = l.width,
+        height = l.height
+    }
+    typeset.FreeLayout(l)
+    typeset.FreeParagraph(p)
+    ret out
+end
+
+@en "DrawText"
+@fa "نوشتن متن"
+pub func DrawText(canvas &: paint.Canvas, text: str, x: f64, y: f64, look: TextLook):
+    if text.Len() == 0 or look.size <= 0.0 or canvas.pixels == null:
+        ret
+    end
+    t := canvas.CurrentTransform()
+    k := math.Sqrt(math.Abs(t.a * t.d - t.b * t.c))
+    if k <= 0.0001:
+        ret
+    end
+    if _web_live():
+        _web_draw_text(canvas, text, x, y, look, t, k)
+        ret
+    end
+    mut p := typeset.Paragraph {}
+    mut l := _dr_layout(text, look, p)
+    mut dx := 0.0
+    mut dy := 0.0
+    _dr_shift(look, l.width, l.height, l.lines.Len() > 0 ? l.lines[0].baseline : 0.0, dx, dy)
+    upright := t.b == 0.0 and t.c == 0.0 and t.a == t.d and t.a > 0.0
+    mut ox := x + dx
+    mut oy := y + dy
+    if upright:
+        ox += t.e / k
+        oy += t.f / k
+        canvas.ReplaceTransform(paint.Identity())
+    else:
+        canvas.ReplaceTransform(paint.Transform {
+            a = t.a / k,
+            b = t.b / k,
+            c = t.c / k,
+            d = t.d / k,
+            e = t.e,
+            f = t.f
+        })
+    end
+    was := _e.scale
+    recording := _px_on
+    _px_on = false
+    _e.scale = k
+    repeat l.runs.Len() in i:
+        _draw_grun(canvas, l, l.runs[i], ox, oy, look.color)
+    end
+    _e.scale = was
+    _px_on = recording
+    canvas.PopTransform()
+    typeset.FreeLayout(l)
+    typeset.FreeParagraph(p)
+end

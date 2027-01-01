@@ -50,8 +50,18 @@ func source_page_failure(): str:
     ret str.Len(rendered) > 0 ? rendered : i18.Tr("page build failed")
 end
 
+// page_tree_free gives back the tree of a page, unless std was loaded in it
+// before the build: its memory is then put back as a whole.
+func page_tree_free(s &: sm.Sema, a &: at.Ast, loaded: bool):
+    if not loaded:
+        sm.Free(s)
+        at.FreeAst(a)
+    end
+end
+
 pub func PageFromSource(sf: src.SourceFile, lang: str): SourcePage:
     mut out := SourcePage {}
+    g_warm_page = ""
     pack := lp.Load(lang)
     if pack == lp.LP_NONE:
         out.diag = i18.Tr("unknown language pack")
@@ -69,7 +79,9 @@ pub func PageFromSource(sf: src.SourceFile, lang: str): SourcePage:
     parse_start := ClockMicros()
     mut toks := tok.StreamNew(sf.path)
     lok := lx.Run(lgr, pack, sf, toks)
-    mut a := at.NewAst()
+    loaded := warm_fits(opt, warm_mode(false, true), true)
+    mut a := loaded ? g_warm_ast : at.NewAst()
+    floor := at.Count(a)
     mut prog := 0
     pok := ps.Run(lgr, toks, a, prog)
     out.parse_us = (ClockMicros() - parse_start) as int
@@ -80,7 +92,10 @@ pub func PageFromSource(sf: src.SourceFile, lang: str): SourcePage:
     if not lok or not pok or not ck:
         out.diag = source_page_failure()
         cc.TableFree(table)
-        at.FreeAst(a)
+        warm_forget()
+        if not loaded:
+            at.FreeAst(a)
+        end
         ret out
     end
 
@@ -91,7 +106,11 @@ pub func PageFromSource(sf: src.SourceFile, lang: str): SourcePage:
     mut ev_names := lo.HoistEventHandlers(a, prog)
     _ws := lo.PrepareWebState(lgr, pack, a, prog, sf.path)
     _vw := lo.PrepareViews(lgr, pack, table, a, prog, sf.path)
-    mut s := sm.New(lgr, sf.path, lp.Code(pack))
+    skip_std := not lo.RoutesActive()
+    mode := warm_mode(false, skip_std)
+    found := warm_fits(opt, mode, true)
+    mut s := warm_sema(lgr, opt, mode, true, sf.path, lp.Code(pack), floor)
+    warm_forget()
     sm.SetCc(s, table)
     each wid in lo.WebStateIds():
         s.layout_ids.Push(wid)
@@ -99,14 +118,20 @@ pub func PageFromSource(sf: src.SourceFile, lang: str): SourcePage:
     sm.SetServerMode(1)
     sm.SetServerPrerender(false)
     sm.SetServerStatic(lo.PageServerSetting(a, prog) ? 1 : 0)
-    sm.SetSkipStdBodies(s, not lo.RoutesActive())
+    sm.SetSkipStdBodies(s, skip_std)
+    sm.SetStdQuick(true)
     sema_ok := sm.Run(s, a, prog)
+    if sema_ok and skip_std and str.Len(sm.CorePath(s)) > 0:
+        used := warm_used(opt, a, s, prog, sf.path, lp.Code(pack), mode, true)
+        if not found or not warm_has(g_warm_wants, used):
+            g_warm_page = used
+        end
+    end
     if not sema_ok or eerr > 0 or lo.ExpandErrors() > expand_before:
         out.diag = source_page_failure()
         ev_names.Free()
         sm.DropDiagSources(s)
-        sm.Free(s)
-        at.FreeAst(a)
+        page_tree_free(s, a, loaded)
         ret out
     end
 
@@ -116,8 +141,7 @@ pub func PageFromSource(sf: src.SourceFile, lang: str): SourcePage:
         out.no_page = true
         ev_names.Free()
         sm.DropDiagSources(s)
-        sm.Free(s)
-        at.FreeAst(a)
+        page_tree_free(s, a, loaded)
         ret out
     end
 
@@ -162,8 +186,7 @@ pub func PageFromSource(sf: src.SourceFile, lang: str): SourcePage:
     dg.Free(diag)
     ev_names.Free()
     sm.DropDiagSources(s)
-    sm.Free(s)
-    at.FreeAst(a)
+    page_tree_free(s, a, loaded)
     ret out
 end
 
@@ -173,4 +196,42 @@ pub func ClockMicros(): i64:
     else:
         ret time.MonoMicros()
     end
+end
+
+pub func PageOnly(source: str, lang: str, target: str): bool:
+    i18.SetLang(lang)
+    pack := lp.Load(lang)
+    if pack == lp.LP_NONE:
+        ret false
+    end
+    mut lgr := lg.New(lg.LOG_OFF, false)
+    mut sf := src.New()
+    sf.path = "main.salam"
+    sf.text = source
+    sf.len = str.Len(source)
+    mut toks := tok.StreamNew(sf.path)
+    lok := lx.Run(lgr, pack, sf, toks)
+    mut a := at.NewAst()
+    mut prog := 0
+    pok := ps.Run(lgr, toks, a, prog)
+    tok.StreamFree(toks)
+    mut table := cc.TableBuild(target, Vector {} as Vector<str>)
+    cc.TableSetPack(table, pack)
+    mut found := false
+    if lok and pok and cc.PruneProgram(
+        a, lgr, sf.path, table, prog
+    ) and lo.FindLayout(a, prog) != 0:
+        found = true
+        entry := lp.Entry(pack)
+        repeat at.ChildCount(a, prog) in i:
+            item := at.Get(a, at.Child(a, prog, i))
+            if item.kind == at.AST_FUNC_DEF and lp.IdentEqual(item.name, entry):
+                found = false
+            end
+        end
+    end
+    at.FreeAst(a)
+    cc.TableFree(table)
+    lg.Free(lgr)
+    ret found
 end

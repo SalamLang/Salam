@@ -118,6 +118,9 @@ pub struct TextSpan:
     @en "lang"
     @fa "زبان"
     pub lang: str = ""
+    @en "object"
+    @fa "شیء"
+    pub object: int = -1
 end
 
 @en "ParagraphStyle"
@@ -144,6 +147,18 @@ pub struct ParagraphStyle:
     @en "lang"
     @fa "زبان"
     pub lang: str = ""
+    @en "strut_ascent"
+    @fa "صعود پایه خط"
+    pub strut_ascent: f64 = 0.0
+    @en "strut_descent"
+    @fa "نزول پایه خط"
+    pub strut_descent: f64 = 0.0
+    @en "x_height"
+    @fa "ارتفاع ایکس"
+    pub x_height: f64 = 0.0
+    @en "tab_size"
+    @fa "اندازه تب"
+    pub tab_size: int = 8
 end
 
 @en "CharInfo"
@@ -176,6 +191,9 @@ pub struct CharInfo:
     @en "face"
     @fa "چهره"
     pub face: int = -1
+    @en "edge"
+    @fa "لبه"
+    pub edge: int = 0
 end
 
 @en "ShapedRun"
@@ -251,6 +269,27 @@ pub struct Paragraph:
     @en "glyphs"
     @fa "گلیف‌ها"
     pub glyphs: Vector<ParagraphGlyph> = Vector {}
+    @en "boxes"
+    @fa "جعبه‌ها"
+    pub boxes: Vector<InlineBox> = Vector {}
+    @en "objects"
+    @fa "شیءها"
+    pub objects: Vector<InlineObject> = Vector {}
+    @en "box_ranges"
+    @fa "بازه‌های جعبه"
+    pub box_ranges: Vector<_BoxRange> = Vector {}
+    @en "object_cp"
+    @fa "نویسه شیءها"
+    pub object_cp: Vector<int> = Vector {}
+    @en "tab_stops"
+    @fa "ایست‌های تب"
+    pub tab_stops: Vector<int> = Vector {}
+    @en "tops"
+    @fa "بالای تکه‌ها"
+    pub tops: Vector<int> = Vector {}
+    @en "bottoms"
+    @fa "پایین تکه‌ها"
+    pub bottoms: Vector<int> = Vector {}
     @en "min_content"
     @fa "کمینه محتوا"
     pub min_content: int = 0
@@ -404,9 +443,15 @@ func _pick_face(
     if base < 0:
         ret prev_face
     end
+    if _emoji_cluster(cps, s, e):
+        emoji := _fc_emoji_face(fc, sp.families, base)
+        if emoji >= 0:
+            ret emoji
+        end
+    end
     sc := unicode.Script(base)
-    if prev_face >= 0 and (sc == unicode.ScriptCommon or sc == unicode.ScriptInherited) and
-        _fc_covers(
+    if prev_face >= 0 and not fc.faces.Ref(prev_face)._color and
+        (sc == unicode.ScriptCommon or sc == unicode.ScriptInherited) and _fc_covers(
             fc, prev_face, base
         ):
         ret prev_face
@@ -453,7 +498,7 @@ end
 func _all_ltr(cps &: Vector<int>, s: int, e: int): bool:
     mut i := s
     until i < e:
-        if cps[i] >= 0x0590:
+        if cps[i] >= 0x0590 and cps[i] != _CP_OBJECT and cps[i] != _CP_ANCHOR:
             ret false
         end
         i++
@@ -510,19 +555,27 @@ func _para_levels(p &: Paragraph, shape_cps &: Vector<int>):
             continue
         end
         mut sub := Vector {} as Vector<int>
+        mut at := Vector {} as Vector<int>
         mut k := s
-        until k < e:
-            sub.Push(shape_cps.Get(k))
-            k++
+        if p.boxes.Len() > 0:
+            _isolated_cps(p, shape_cps, s, e, sub, at)
+        else:
+            until k < e:
+                sub.Push(shape_cps.Get(k))
+                k++
+            end
         end
         txt := _utf8_encode_all(sub)
         base := _base_level(sub, p.style.direction)
-        levels := bidi.Levels(txt, p.style.direction)
+        mut levels := bidi.Levels(txt, p.style.direction)
+        if p.boxes.Len() > 0:
+            _outer_levels(p, s, e, levels)
+        end
         mut lastlv := base
         k = s
         until k < e:
             mut c := p.chars.Get(k)
-            mut lv := levels.Get(k - s)
+            mut lv := levels.Get(at.Len() > 0 ? at[k - s] : k - s)
             if lv < 0:
                 lv = lastlv
             end
@@ -540,6 +593,7 @@ func _para_levels(p &: Paragraph, shape_cps &: Vector<int>):
         end
         levels.Free()
         sub.Free()
+        at.Free()
         mem.Free(txt as void*)
         s = e + 1
     end
@@ -618,7 +672,7 @@ func _white_space(p &: Paragraph, shape_cps &: Vector<int>):
                 c.flags |= _CF_HIDDEN
             end
             prev_space = true
-        else:
+        else cp != _CP_ANCHOR:
             prev_space = false
         end
         if _is_word_cp(cp):
@@ -654,7 +708,7 @@ func _make_runs(
             e++
         end
         sp := p.spans.Get(p.chars.Get(i).span)
-        if not _cf(p, i, _CF_HIDDEN) or face < 0:
+        if (not _cf(p, i, _CF_HIDDEN) or face < 0) and sp.object < 0:
             f2 := _pick_face(fc, sp, shape_cps, i, e, face)
             if f2 >= 0:
                 face = f2
@@ -715,6 +769,11 @@ func _make_runs(
     end
 end
 
+func _script_joins(sc: int): bool:
+    ret sc == unicode.ScriptArabic or sc == unicode.ScriptSyriac or sc == unicode.ScriptMongolian or
+        sc == unicode.ScriptNko or sc == unicode.ScriptMandaic or sc == unicode.ScriptPhagsPa
+end
+
 func _shape_runs(
     p &: Paragraph, fc &: FontCollection, shape_cps &: Vector<int>, scripts &: Vector<int>
 ):
@@ -736,7 +795,10 @@ func _shape_runs(
         r.glyph_start = p.glyphs.Len()
         sp := p.spans.Get(r.span)
         mut f := FaceFont(fc, r.face)
-        if FontValid(f):
+        if sp.object >= 0:
+            oc := p.chars.Ref(r.cp_start)
+            oc.advance = _to26(p.objects.Get(sp.object).width)
+        else FontValid(f):
             mut lang := sp.lang
             if str.Len(lang) == 0:
                 lang = p.style.lang
@@ -747,6 +809,8 @@ func _shape_runs(
             if ls != 0:
                 off = (1 << _FB_LIGA) | (1 << _FB_CLIG) | (1 << _FB_CALT)
             end
+            script := scripts.Get(r.cp_start)
+            joined := ls != 0 and _script_joins(script)
             mut b := _Buf {}
             _shape_buf(
                 f,
@@ -756,7 +820,7 @@ func _shape_runs(
                 r.cp_start,
                 r.cp_end,
                 (r.level % 2) == 1,
-                _opentype_script_tag(scripts.Get(r.cp_start)),
+                _opentype_script_tag(script),
                 _lang_tag(lang),
                 off,
                 b
@@ -772,7 +836,9 @@ func _shape_runs(
                     g.x_offset = _scale26(b.xo.Get(q), r.size64, f.units_per_em)
                     g.y_offset = _scale26(b.yo.Get(q), r.size64, f.units_per_em)
                     if g.cp != last_cp:
-                        if ls != 0 and _cf(p, g.cp, _CF_GSTART):
+                        if ls != 0 and _cf(
+                            p, g.cp, _CF_GSTART
+                        ) and (not joined or _cf(p, g.cp, _CF_SPACE)):
                             g.advance += ls
                         end
                         if ws != 0 and _cf(p, g.cp, _CF_SPACE):
@@ -848,6 +914,98 @@ func _shape_runs(
     end
 end
 
+func _tab_stops(p &: Paragraph, fc &: FontCollection):
+    if not _ws_mode_pre(p.style.white_space) or p.style.tab_size <= 0:
+        ret
+    end
+    each c in p.chars:
+        if c.cp != 0x09:
+            continue
+        end
+        if p.tab_stops.Len() == 0:
+            p.tab_stops.Zeros(p.spans.Len())
+        end
+        if p.tab_stops[c.span] != 0:
+            continue
+        end
+        sp := p.spans.Get(c.span)
+        mut f := FaceFont(fc, FaceForCodepoint(fc, sp.families, sp.weight, sp.italic, 0x20))
+        if FontValid(f):
+            space := _scale26(
+                GlyphAdvance(f, _glyph_index(f, 0x20)), _to26(sp.size), f.units_per_em
+            ) + _to26(sp.letter_spacing) + _to26(sp.word_spacing)
+            p.tab_stops.Set(c.span, space * p.style.tab_size)
+        end
+    end
+end
+
+func _edge_shift(p &: Paragraph, k: int, from: int): int:
+    mut x := 0
+    repeat p.boxes.Len() in i:
+        r := p.box_ranges.Ref(i)
+        if r.s < from or r.first <= r.s:
+            continue
+        end
+        b := p.boxes.Get(i)
+        w := _to26(b.margin_start) + _to26(b.edge_start)
+        if k == r.s:
+            x += w
+        end
+        if k == r.first:
+            x -= w
+        end
+    end
+    ret x
+end
+
+func _set_tabs(p &: Paragraph, from: int, upto: int):
+    if p.tab_stops.Len() == 0:
+        ret
+    end
+    n := p.chars.Len()
+    mut x := 0
+    mut k := from
+    until k < n and (k == from or not _cf(p, k - 1, _CF_HARD)):
+        c := p.chars.Ref(k)
+        if upto > 0 and x > upto and c.brk != _BRK_NONE:
+            break
+        end
+        x += _edge_shift(p, k, from)
+        stop := c.cp == 0x09 ? p.tab_stops[c.span] : 0
+        if stop > 0:
+            mut gap := stop - x % stop
+            if gap < stop / p.style.tab_size / 2:
+                gap += stop
+            end
+            if c.advance != gap + c.edge:
+                c.advance = gap + c.edge
+                _tab_glyph(p, k, gap)
+            end
+        end
+        x += c.advance
+        k++
+    end
+end
+
+func _tab_glyph(p &: Paragraph, cp: int, gap: int):
+    mut left := gap
+    each r in p.runs:
+        if cp < r.cp_start or cp >= r.cp_end:
+            continue
+        end
+        mut i := r.glyph_start
+        until i < r.glyph_end:
+            g := p.glyphs.Ref(i)
+            if g.cp == cp:
+                g.advance = left
+                left = 0
+            end
+            i++
+        end
+        ret
+    end
+end
+
 func _breaks(p &: Paragraph, shape_cps &: Vector<int>):
     mut brk := Vector {} as Vector<int>
     defer brk.Free()
@@ -897,6 +1055,7 @@ func _intrinsic(p &: Paragraph):
     mut minw := 0
     mut line_s := 0
     mut piece_s := 0
+    _set_tabs(p, 0, 0)
     mut i := 1
     until i <= n:
         b := i == n ? _BRK_MUST : p.chars.Get(i).brk
@@ -913,6 +1072,7 @@ func _intrinsic(p &: Paragraph):
                 maxw = lw
             end
             line_s = i
+            _set_tabs(p, i, 0)
         end
         i++
     end
@@ -937,11 +1097,7 @@ func _intrinsic(p &: Paragraph):
     p.max_content = maxw
 end
 
-@en "NewParagraph"
-@fa "بند تازه"
-pub func NewParagraph(fc &: FontCollection, spans: Vector<TextSpan>, style: ParagraphStyle): Paragraph:
-    mut p := Paragraph {}
-    p.style = style
+func _build_paragraph(p &: Paragraph, fc &: FontCollection, spans: Vector<TextSpan>):
     each sp in spans:
         p.spans.Push(sp)
     end
@@ -949,6 +1105,7 @@ pub func NewParagraph(fc &: FontCollection, spans: Vector<TextSpan>, style: Para
         p.spans.Push(TextSpan {})
     end
     _decode_spans(p)
+    _box_ranges(p)
     mut shape_cps := Vector {} as Vector<int>
     defer shape_cps.Free()
     _white_space(p, shape_cps)
@@ -958,8 +1115,40 @@ pub func NewParagraph(fc &: FontCollection, spans: Vector<TextSpan>, style: Para
     _resolve_scripts(shape_cps, scripts)
     _make_runs(p, fc, shape_cps, scripts)
     _shape_runs(p, fc, shape_cps, scripts)
+    _tab_stops(p, fc)
+    _fold_edges(p)
+    _span_line_metrics(p, fc)
     _breaks(p, shape_cps)
     _intrinsic(p)
+end
+
+@en "NewParagraph"
+@fa "بند تازه"
+pub func NewParagraph(fc &: FontCollection, spans: Vector<TextSpan>, style: ParagraphStyle): Paragraph:
+    mut p := Paragraph {}
+    p.style = style
+    _build_paragraph(p, fc, spans)
+    ret p
+end
+
+@en "NewInlineParagraph"
+@fa "بند درون‌خطی تازه"
+pub func NewInlineParagraph(
+    fc &: FontCollection,
+    spans: Vector<TextSpan>,
+    boxes: Vector<InlineBox>,
+    objects: Vector<InlineObject>,
+    style: ParagraphStyle
+): Paragraph:
+    mut p := Paragraph {}
+    p.style = style
+    each b in boxes:
+        p.boxes.Push(b)
+    end
+    each o in objects:
+        p.objects.Push(o)
+    end
+    _build_paragraph(p, fc, spans)
     ret p
 end
 
@@ -993,6 +1182,13 @@ pub func FreeParagraph(p &: Paragraph):
     p.chars.Free()
     p.runs.Free()
     p.glyphs.Free()
+    p.boxes.Free()
+    p.objects.Free()
+    p.box_ranges.Free()
+    p.object_cp.Free()
+    p.tab_stops.Free()
+    p.tops.Free()
+    p.bottoms.Free()
     mem.Free(p.text as void*)
     p.text = ""
     p.spans = Vector {} as Vector<TextSpan>
@@ -1000,4 +1196,11 @@ pub func FreeParagraph(p &: Paragraph):
     p.chars = Vector {} as Vector<CharInfo>
     p.runs = Vector {} as Vector<ShapedRun>
     p.glyphs = Vector {} as Vector<ParagraphGlyph>
+    p.boxes = Vector {} as Vector<InlineBox>
+    p.objects = Vector {} as Vector<InlineObject>
+    p.box_ranges = Vector {} as Vector<_BoxRange>
+    p.object_cp = Vector {} as Vector<int>
+    p.tab_stops = Vector {} as Vector<int>
+    p.tops = Vector {} as Vector<int>
+    p.bottoms = Vector {} as Vector<int>
 end

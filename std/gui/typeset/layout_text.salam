@@ -14,6 +14,7 @@
 package typeset
 
 import str
+import math
 
 @en "PlacedGlyph"
 @fa "گلیف جایگذاری‌شده"
@@ -83,6 +84,9 @@ pub struct GlyphRun:
     @en "ellipsis"
     @fa "سه نقطه"
     pub ellipsis: bool = false
+    @en "slant"
+    @fa "کجی ساختگی"
+    pub slant: bool = false
 end
 
 @en "LineBox"
@@ -153,6 +157,12 @@ pub struct TextLayout:
     @en "glyphs"
     @fa "گلیف‌ها"
     pub glyphs: Vector<PlacedGlyph> = Vector {}
+    @en "pieces"
+    @fa "پاره‌ها"
+    pub pieces: Vector<InlinePiece> = Vector {}
+    @en "objects"
+    @fa "شیءها"
+    pub objects: Vector<PlacedObject> = Vector {}
     @en "width"
     @fa "پهنا"
     pub width: f64 = 0.0
@@ -165,6 +175,9 @@ pub struct TextLayout:
     @en "truncated"
     @fa "بریده‌شده"
     pub truncated: bool = false
+    @en "overhang"
+    @fa "بیرون‌زدگی"
+    pub overhang: f64 = 0.0
 end
 
 struct _Seg:
@@ -172,6 +185,7 @@ struct _Seg:
     pub ce: int = 0
     pub level: int = 0
     pub run: int = -1
+    pub gap: int = 1000
 end
 
 struct _LLine:
@@ -204,10 +218,12 @@ func _break_lines(p &: Paragraph, max26: int, lines &: Vector<_LLine>):
     end
     wrap := max26 > 0 and _ws_wraps(p.style.white_space)
     split := p.style.overflow_wrap != OverflowWrap.Normal
+    limit := wrap ? max26 : 0
     mut line_s := 0
     mut cur := 0
     mut has := false
     mut piece_s := 0
+    _set_tabs(p, 0, limit)
     mut i := 1
     until i <= n:
         b := i == n ? _BRK_MUST : p.chars.Get(i).brk
@@ -216,10 +232,12 @@ func _break_lines(p &: Paragraph, max26: int, lines &: Vector<_LLine>):
             continue
         end
         ce := _content_end(p, piece_s, i)
-        cw := _width(p, piece_s, ce)
+        mut cw := _width(p, piece_s, ce)
         if wrap and has and cur + cw > max26:
             _push_line(lines, line_s, piece_s, false)
             line_s = piece_s
+            _set_tabs(p, line_s, limit)
+            cw = _width(p, piece_s, ce)
             cur = 0
             has = false
         end
@@ -229,10 +247,12 @@ func _break_lines(p &: Paragraph, max26: int, lines &: Vector<_LLine>):
             mut k := piece_s
             until k < ce:
                 ke := _next_gstart(p, k, ce)
-                gw := _width(p, k, ke)
+                mut gw := _width(p, k, ke)
                 if acc + gw > max26 and k > gs:
                     _push_line(lines, gs, k, false)
                     gs = k
+                    _set_tabs(p, k, limit)
+                    gw = _width(p, k, ke)
                     acc = 0
                 end
                 acc += gw
@@ -248,6 +268,7 @@ func _break_lines(p &: Paragraph, max26: int, lines &: Vector<_LLine>):
         if b == _BRK_MUST:
             _push_line(lines, line_s, i, _cf(p, i - 1, _CF_HARD))
             line_s = i
+            _set_tabs(p, i, limit)
             cur = 0
             has = false
         end
@@ -282,6 +303,18 @@ func _face_vmetrics(fc &: FontCollection, face: int, sp: TextSpan, top &: int, b
     bottom = lh - top
 end
 
+func _flip_gaps(segs &: Vector<_Seg>, s: int, e: int):
+    outside := segs.Get(e - 1).gap
+    mut k := e - 1
+    until k > s:
+        sg := segs.Ref(k)
+        sg.gap = segs.Get(k - 1).gap
+        k--
+    end
+    first := segs.Ref(s)
+    first.gap = outside
+end
+
 func _reorder(segs &: Vector<_Seg>):
     n := segs.Len()
     if n < 2:
@@ -292,6 +325,7 @@ func _reorder(segs &: Vector<_Seg>):
     each s in segs:
         if s.level > hi: hi = s.level end
         if s.level % 2 == 1 and s.level < lo_odd: lo_odd = s.level end
+        if s.gap % 2 == 1 and s.gap < lo_odd: lo_odd = s.gap end
     end
     mut lv := hi
     until lv >= lo_odd and lv > 0:
@@ -301,8 +335,8 @@ func _reorder(segs &: Vector<_Seg>):
                 i++
                 continue
             end
-            mut e := i
-            until e < n and segs.Get(e).level >= lv:
+            mut e := i + 1
+            until e < n and segs.Get(e).level >= lv and segs.Get(e).gap >= lv:
                 e++
             end
             mut a := i
@@ -314,6 +348,7 @@ func _reorder(segs &: Vector<_Seg>):
                 a++
                 b--
             end
+            _flip_gaps(segs, i, e)
             i = e
         end
         lv--
@@ -363,6 +398,22 @@ func _ellipsis_glyphs(
     end
     _buf_free(b)
     ret w
+end
+
+func _mark_ink(p &: Paragraph, fc &: FontCollection, l &: TextLayout, first: int):
+    mut k := first
+    until k < l.runs.Len():
+        gr := l.runs.Ref(k)
+        if gr.face >= 0:
+            face := fc.faces.Ref(gr.face)
+            italic := p.spans.Ref(gr.span).italic
+            gr.slant = italic and not face.italic
+            if (italic or face._color) and gr.size * 0.3 > l.overhang:
+                l.overhang = gr.size * 0.3
+            end
+        end
+        k++
+    end
 end
 
 func _prev_visible_gstart(p &: Paragraph, s: int, k: int): int:
@@ -468,6 +519,9 @@ func _place_line(
         end
         ri++
     end
+    if p.boxes.Len() > 0:
+        _isolate_gaps(p, segs)
+    end
     _reorder(segs)
     mut lb := LineBox {}
     lb.cp_start = ll.s
@@ -483,10 +537,30 @@ func _place_line(
     mut pen := 0
     mut asc := 0
     mut desc := 0
-    _face_vmetrics(fc, p.spans.Len() > 0 ? _first_face(p) : -1, p.spans.Get(0), asc, desc)
+    if p.style.strut_ascent + p.style.strut_descent > 0.0:
+        asc = _to26(p.style.strut_ascent)
+        desc = _to26(p.style.strut_descent)
+    else p.tops[0] >= 0:
+        asc = p.tops[0]
+        desc = p.bottoms[0]
+    else:
+        _face_vmetrics(fc, _first_face(p), p.spans.Get(0), asc, desc)
+    end
+    boxed := p.boxes.Len() > 0
+    mut bx := _LineBoxes {}
+    if boxed:
+        _line_boxes(p, segs, ll.s, ce, l.lines.Len(), bx)
+    end
+    objects_from := l.objects.Len()
+    mut tall_top := 0
+    mut tall_bottom := 0
     mut si := 0
     until si < segs.Len():
         sg := segs.Get(si)
+        if boxed:
+            _open_pieces(bx, si, pen)
+            pen += bx.pre[si]
+        end
         si++
         mut gr := GlyphRun {}
         gr.x = _from26(pen)
@@ -521,11 +595,21 @@ func _place_line(
             gr.span = r.span
             gr.size = sp.size
             gr.tag = sp.tag
-            mut top := 0
-            mut bot := 0
-            _face_vmetrics(fc, r.face, sp, top, bot)
-            if top > asc: asc = top end
-            if bot > desc: desc = bot end
+            if sp.object >= 0:
+                _object_extent(p, sp.object, asc, desc, tall_top, tall_bottom)
+                l.objects.Push(
+                    PlacedObject { object = sp.object, line = l.lines.Len(), x = _from26(pen) }
+                )
+                pen += _to26(p.objects.Get(sp.object).width)
+            else:
+                mut top := p.tops[r.span]
+                mut bot := p.bottoms[r.span]
+                if top < 0:
+                    _face_vmetrics(fc, r.face, sp, top, bot)
+                end
+                if top > asc: asc = top end
+                if bot > desc: desc = bot end
+            end
             trailing := sg.cs >= ce
             count := r.glyph_end - r.glyph_start
             mut q := 0
@@ -560,8 +644,20 @@ func _place_line(
         gr.glyph_count = l.glyphs.Len() - gr.glyph_start
         gr.width = _from26(pen - seg_pen)
         l.runs.Push(gr)
+        if boxed:
+            _close_pieces(bx, si - 1, pen)
+            pen += bx.post[si - 1]
+        end
     end
+    each pc in bx.pieces:
+        m := p.boxes.Ref(pc.box).metrics
+        asc = math.MaxI(asc, _to26(m.line_ascent))
+        desc = math.MaxI(desc, _to26(m.line_descent))
+    end
+    asc = math.MaxI(asc, tall_bottom - desc)
+    desc = math.MaxI(desc, tall_top - asc)
     lb.run_count = l.runs.Len() - lb.run_start
+    _mark_ink(p, fc, l, lb.run_start)
     total := pen
     cw := total - trailing_w
     mut container := max26
@@ -607,6 +703,19 @@ func _place_line(
             q++
         end
         k++
+    end
+    each pc in bx.pieces:
+        mut out := pc
+        out.x += lb.x
+        l.pieces.Push(out)
+    end
+    repeat l.objects.Len() - objects_from in i:
+        o := l.objects.Ref(objects_from + i)
+        o.x += lb.x
+        o.y = _from26(top26 + _object_top(p, o.object, asc, desc))
+    end
+    if boxed:
+        _free_line_boxes(bx)
     end
     top26 += asc + desc
     l.lines.Push(lb)
@@ -681,7 +790,11 @@ pub func FreeLayout(l &: TextLayout):
     l.lines.Free()
     l.runs.Free()
     l.glyphs.Free()
+    l.pieces.Free()
+    l.objects.Free()
     l.lines = Vector {} as Vector<LineBox>
     l.runs = Vector {} as Vector<GlyphRun>
     l.glyphs = Vector {} as Vector<PlacedGlyph>
+    l.pieces = Vector {} as Vector<InlinePiece>
+    l.objects = Vector {} as Vector<PlacedObject>
 end

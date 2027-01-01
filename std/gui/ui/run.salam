@@ -23,6 +23,7 @@ import gui.reactive
 import gui.window
 
 func _free_engine():
+    _press_forget()
     if not _e.ready:
         ret
     end
@@ -105,7 +106,8 @@ func _start_dom(cur_node: _Dom, o: Options): bool:
     end
     _e.ready = true
     _e.script = o.script
-    _e.dark = window.CurrentColorScheme() == window.ColorScheme.Dark
+    _e.sys_dark = window.CurrentColorScheme() == window.ColorScheme.Dark
+    _e.dark = _e.sys_dark
     _e.reduced = window.ReducedMotion()
     _env_push()
     _style_all()
@@ -121,6 +123,7 @@ end
 
 func _apply_states():
     _e.states_dirty = false
+    _pick_forget()
     _e.restyled.Clear()
     _restyle_states()
     _sync_restyled()
@@ -168,13 +171,7 @@ func _anim_tick():
     end
 end
 
-func _frame_update():
-    reactive.SetTime(_e.has_win ? window.Clock() : _now())
-    _touch_tick()
-    _sb_tick()
-    if _e.states_dirty:
-        _apply_states()
-    end
+func _settle():
     mut guard := 0
     until (_e.dirty_view or _e.dirty_style or _e.dirty_layout or _e.dirty_dom) and guard < 4:
         guard++
@@ -209,6 +206,26 @@ func _frame_update():
             _relayout()
         end
     end
+end
+
+func _frame_update():
+    reactive.SetTime(_e.has_win ? window.Clock() : _now())
+    _touch_tick()
+    _fr_tick()
+    _sb_tick()
+    _later_tick()
+    _toast_tick()
+    if _e.states_dirty:
+        _apply_states()
+    end
+    _settle()
+    mut rounds := 0
+    until rounds < 4 and _hk_tick():
+        rounds++
+        _e.dirty_view = true
+        _settle()
+    end
+    _late_focus()
     _anim_tick()
     if _e.dirty_layout:
         _e.dirty_layout = false
@@ -217,6 +234,13 @@ func _frame_update():
     if _e.dirty_place:
         _e.dirty_place = false
         _place_all()
+    end
+    if _rs_list.Len() > 0:
+        _rs_check()
+        if _e.dirty_layout:
+            _e.dirty_layout = false
+            _relayout()
+        end
     end
     _xf_update()
     _anims_running()
@@ -302,16 +326,20 @@ end
 
 func _handle(ev: window.Event):
     _pen_note(ev)
+    _ptr = ev.pointer
     if ev.pointer_kind == window.PointerKind.Touch and not _e.touch:
         _e.touch = true
         _env_push()
     end
     switch ev.kind:
         window.EventKind.Pause:
+            _raw_cancel_all()
+            _fr_pause(true)
             _pause_hook()
             ret
         end
         window.EventKind.Resume:
+            _fr_pause(false)
             _set_reduced(window.ReducedMotion())
             _resume_hook()
             _wv_forget()
@@ -403,19 +431,28 @@ func _handle(ev: window.Event):
         end
         window.EventKind.PointerLeave:
             if ev.pointer_kind == window.PointerKind.Pen:
+                if _pen_held:
+                    _pen_held = false
+                    _press_cancel(ev.x, ev.y)
+                end
                 _pen_gone()
             end
             if _e.hover >= 0:
-                _fire(_e.hover, "mouseleave", false)
+                _fire_leave(_e.hover, -1)
                 _set_hover(-1)
+            end
+            if not _bar_held:
+                _bar_look(-1, true)
             end
             break
         end
         window.EventKind.PointerDown:
+            _pen_held = ev.pointer_kind == window.PointerKind.Pen
             _pointer_down(ev.x, ev.y, _button_of(ev.button), ev.clicks, ev.modifiers)
             break
         end
         window.EventKind.PointerUp:
+            _pen_held = false
             _pointer_up(ev.x, ev.y, _button_of(ev.button), ev.clicks, ev.modifiers)
             break
         end
@@ -449,8 +486,8 @@ func _handle(ev: window.Event):
         end
         window.EventKind.ColorSchemeChanged:
             dark := ev.scheme == window.ColorScheme.Dark
-            if dark != _e.dark:
-                _e.dark = dark
+            if dark != _e.sys_dark:
+                _e.sys_dark = dark
                 _env_push()
                 _style_all()
                 _e.dirty_layout = true
@@ -470,6 +507,11 @@ func _handle(ev: window.Event):
             break
         end
         window.EventKind.FocusOut:
+            _pull = -1
+            if _bar_release():
+                _e.capture = -1
+                _bar_look(-1, true)
+            end
             _e.states_dirty = true
             break
         end
@@ -489,6 +531,7 @@ func _step(timeout: int): bool:
     if ev.kind == window.EventKind.None and timeout != 0:
         ev = window.Wait(timeout)
     end
+    began := window.PreciseClock()
     until ev.kind != window.EventKind.None or first:
         first = false
         if ev.kind != window.EventKind.None:
@@ -506,6 +549,7 @@ func _step(timeout: int): bool:
     if device.WatchReady():
         _device_changed()
     end
+    _ := _post_run()
     _fp_poll()
     _dd_sync()
     _sf_settle()
@@ -522,7 +566,7 @@ func _step(timeout: int): bool:
     if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         _spi_pump(changed)
     end
-    _paint_frame()
+    _fr_note(began, _paint_frame())
     ret true
 end
 
@@ -530,10 +574,10 @@ func _frames_wanted(): bool:
     if _e.anims.Len() > 0 or _play_pending() or reactive.AnimationsRunning():
         ret true
     end
-    if _tid >= 0 or _tfling:
+    if _tid >= 0 or _tfling or _fr_wanted():
         ret true
     end
-    if _sb_level > 0 and _sb_wait() == 0:
+    if (_sb_level > 0 and _sb_wait() == 0) or _later_wait() == 0 or _toast_wait() == 0:
         ret true
     end
     ret _e.dirty_view or _e.dirty_style or _e.dirty_layout or _e.dirty_dom or _e.dirty_place
@@ -548,6 +592,14 @@ func _idle_wait(): int:
     bar := _sb_wait()
     if bar >= 0 and (wait < 0 or bar < wait):
         wait = bar
+    end
+    soon := _later_wait()
+    if soon >= 0 and (wait < 0 or soon < wait):
+        wait = soon
+    end
+    toast := _toast_wait()
+    if toast >= 0 and (wait < 0 or toast < wait):
+        wait = toast
     end
     ret wait
 end

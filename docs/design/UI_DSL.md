@@ -587,9 +587,9 @@ because inference cannot express them; none is implemented until decided.
    the returned lambda of the block. The alternative is attributes
    (`mount = ...`) on the first element. Decided: the blocks, with the
    Persian `هنگام ورود:`, `هنگام خروج:` and `هنگام تغییر الف، ب:`. They run
-   in web builds (`ws_hook_js` in the runtime); the native toolkit and
-   static pages report E294 until they implement them, and SSR leaves them
-   out. A change hook compares the text of its values, so it watches
+   in web builds (`ws_hook_js` in the runtime) and in native pages
+   (`gui/ui/hooks.salam`, for desktop, Android and iOS), once the page has
+   been laid out; static pages report E294 and SSR leaves them out. A change hook compares the text of its values, so it watches
    scalars.
 3. **Async values.** `load(func)` returning a value with `.loading`, `.error`,
    `.ready`, `.value`, and `every(ms, func)` / `after(ms, func)` timers owned
@@ -622,7 +622,7 @@ pub func FromArgb(v: u32): Color
 pub func Argb(c: Color): u32                     straight (not premultiplied), clamped to sRGB
 pub func Css(c: Color): str                      shortest CSS that every current browser renders the same
 pub func Mix(a: Color, b: Color, amount: f64): Color      in oklab
-pub func Lerp(a: Color, b: Color, t: f64): Color          for transitions, in oklab, premultiplied alpha
+pub func Lerp(a: Color, b: Color, t: f64): Color          in oklab, premultiplied alpha; transitions of styles use sRGB as browsers do
 ```
 
 `light dark(a, b)` parses to a colour with both variants kept (the exact

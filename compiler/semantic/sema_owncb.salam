@@ -48,26 +48,41 @@ func ocb_named(a &: at.Ast, nid: int, name: str): bool:
     ret false
 end
 
-func ocb_local(a &: at.Ast, body: int, name: str, muts: bool): int:
-    mut seen := Vector {} as Vector<str>
-    mut dup := Vector {} as Vector<str>
-    io_names(a, body, seen, dup)
-    twice := ow_str_in(dup, name)
-    seen.Free()
-    dup.Free()
-    if twice:
+func ocb_index(a &: at.Ast, nid: int, in_lam: bool, out &: HashMap<str, int>):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    k := n.kind
+    if (k == at.AST_VAR_DECL or k == at.AST_CONST_DECL or k == at.AST_PARAM or k == at.AST_REPEAT or
+        k == at.AST_FOR) and str.Len(n.name) > 0:
+        once := k == at.AST_VAR_DECL and not in_lam and not out.Has(n.name)
+        out.Put(n.name, once ? nid : 0)
+    end
+    inner := in_lam or k == at.AST_LAMBDA
+    ocb_index(a, n.a, inner, out)
+    ocb_index(a, n.b, inner, out)
+    ocb_index(a, n.c, inner, out)
+    ocb_index(a, n.d, inner, out)
+    repeat n.list.Len() in i:
+        ocb_index(a, n.list.Get(i), inner, out)
+    end
+end
+
+func ocb_decl(a &: at.Ast, decls &: HashMap<str, int>, name: str, muts: bool): int:
+    if not decls.Has(name):
         ret 0
     end
-    mut decls := Vector {} as Vector<int>
-    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
-    mut decl := 0
-    each d in decls:
-        if str.Equals(at.At(a, d).name, name):
-            decl = d
-        end
-    end
-    decls.Free()
+    decl := decls.Get(name)
     ret decl == 0 or (at.At(a, decl).is_mut and not muts) ? 0 : decl
+end
+
+func ocb_local(o &: Ow, a &: at.Ast, name: str, muts: bool): int:
+    if not o.decls_ready:
+        ocb_index(a, o.body, false, o.decls)
+        o.decls_ready = true
+    end
+    ret ocb_decl(a, o.decls, name, muts)
 end
 
 func ocb_field(s &: Sema, o &: Ow, a &: at.Ast, callee: int): int:
@@ -76,7 +91,7 @@ func ocb_field(s &: Sema, o &: Ow, a &: at.Ast, callee: int): int:
         ret 0
     end
     name := at.At(a, obj).name
-    decl := ocb_local(a, o.body, name, true)
+    decl := ocb_local(o, a, name, true)
     lit := decl == 0 ? 0 : ow_strip_cast(a, at.At(a, decl).a)
     if lit == 0 or at.KindOf(a, lit) != at.AST_STRUCT_LIT:
         ret 0
@@ -138,15 +153,9 @@ func ocb_find(s &: Sema, o &: Ow, a &: at.Ast, call: int, lenient: bool): int:
     end
     name := at.At(a, callee).name
     mut decls := Vector {} as Vector<int>
-    su_collect_kind(a, o.body, at.AST_VAR_DECL, decls)
-    mut found := 0
-    mut decl := 0
-    each d in decls:
-        if str.Equals(at.At(a, d).name, name):
-            found++
-            decl = d
-        end
-    end
+    su_decls_named(a, o.body, name, decls)
+    found := decls.Len()
+    decl := found > 0 ? decls.Get(0) : 0
     decls.Free()
     if found != 1 or at.At(a, decl).is_mut:
         ret 0
@@ -369,7 +378,7 @@ func ocb_bound(s &: Sema, o &: Ow, a &: at.Ast, arg: int): int:
     if at.KindOf(a, arg) != at.AST_IDENTIFIER or su_call_decl(s, arg) != 0:
         ret 0
     end
-    decl := ocb_local(a, o.body, at.At(a, arg).name, false)
+    decl := ocb_local(o, a, at.At(a, arg).name, false)
     val := decl == 0 ? 0 : ow_strip_cast(a, at.At(a, decl).a)
     if val == 0 or at.KindOf(a, val) != at.AST_LAMBDA:
         ret 0

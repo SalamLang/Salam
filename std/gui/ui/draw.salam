@@ -112,7 +112,7 @@ func _eff_opacity(node: int, s &: style.Style): f64:
     dim := cur_node.k == _K_BUTTON or cur_node.k == _K_INPUT or cur_node.k == _K_SELECT or
         cur_node.k == _K_TEXTAREA
     if dim and _is_disabled_state(node) and (cur_node.smask & (1 << STATE_DISABLED)) == 0:
-        op *= 0.5
+        op = math.Min(op, 0.5)
     end
     ret op
 end
@@ -189,6 +189,11 @@ func _clip_rect_of(
         outr.Push(radii)
         n++
     end
+    if node == 0 and (_e.bar_w > 0.0 or _e.bar_h > 0.0):
+        out.Push(_rect(0.0, 0.0, _e.width - _e.bar_w, _e.height - _e.bar_h))
+        outr.Push(paint.Radii {})
+        n++
+    end
     if ox or oy or leaf:
         pb := _pad_box(g, b)
         big := 1.0e5
@@ -220,7 +225,7 @@ end
 
 func _filters_inside(node: int): bool:
     each k in _e.dom.nodes[node].kids:
-        if _e.fid[k] < 0:
+        if _e.fid[k] < 0 and _e.in_run[k] < 0:
             continue
         end
         mut chain := _chain_of(_e.cs[k], _e.us[k].font)
@@ -240,17 +245,21 @@ func _layer_rect(node: int, r: paint.Rect): paint.Rect:
         ret r
     end
     d := _e.damage.Bounds()
-    x0 := math.Max(r.x, ((d.x - 1) as f64) / _e.scale)
-    y0 := math.Max(r.y, ((d.y - 1) as f64) / _e.scale)
-    x1 := math.Min(r.x + r.width, ((d.x + d.width + 1) as f64) / _e.scale)
-    y1 := math.Min(r.y + r.height, ((d.y + d.height + 1) as f64) / _e.scale)
-    ret _rect(x0, y0, math.Max(0.0, x1 - x0), math.Max(0.0, y1 - y0))
+    x0 := math.Max(r.x, (d.x - 1) as f64)
+    y0 := math.Max(r.y, (d.y - 1) as f64)
+    x1 := math.Min(r.x + r.width, (d.x + d.width + 1) as f64)
+    y1 := math.Min(r.y + r.height, (d.y + d.height + 1) as f64)
+    ret paint.RectOf(x0, y0, math.Max(0.0, x1 - x0), math.Max(0.0, y1 - y0))
 end
 
 func _paint_children(cv &: paint.Canvas, node: int):
     mut ord := _kid_order(node)
     each k in ord:
-        if _e.layered and _e.fid[k] >= 0 and _e.cs[k].layer != 0:
+        if _e.fid[k] < 0 and _is_contents(k):
+            _paint_children(cv, k)
+            continue
+        end
+        if _is_float(k) or (_e.layered and _e.fid[k] >= 0 and _e.in_run[k] < 0 and _e.cs[k].layer != 0):
             continue
         end
         ri := _e.node_run[k]
@@ -263,15 +272,26 @@ func _paint_children(cv &: paint.Canvas, node: int):
                 f.y - ts,
                 f.x + math.Max(f.w, f.lay.width) + ts,
                 f.y + math.Max(f.h, f.lay.height) + ts
-            ):
+            ) or (f.obj_el.Len() > 0 and _atoms_show(f)):
                 _paint_run(cv, ri)
             end
         end
-        if _e.fid[k] >= 0:
+        if _e.fid[k] >= 0 and _e.in_run[k] < 0:
             _paint_node(cv, k)
         end
     end
     ord.Free()
+end
+
+func _paint_floats(cv &: paint.Canvas):
+    mut open := _open_floats()
+    each r in open:
+        c := _float_piece(r, true)
+        if c >= 0 and _e.fid[c] >= 0:
+            _paint_node(cv, c)
+        end
+    end
+    open.Free()
 end
 
 func _paint_content(
@@ -307,6 +327,9 @@ func _paint_content(
         end
     end
     over.Free()
+    if node == 0:
+        _paint_floats(cv)
+    end
     repeat n:
         _px_pop_clip(cv)
     end
@@ -400,7 +423,7 @@ func _paint_node(cv &: paint.Canvas, node: int):
     mut own := [0.0, 0.0, 0.0, 0.0]
     _ink_page(node, own)
     if filtered or _in_damage(node, own[0], own[1], own[2], own[3]):
-        _paint_box(cv, node, b, g, s, u, radii)
+        _paint_box(cv, node, node == 0 ? _bar_box(0) : b, g, s, u, radii)
     end
     _paint_content(cv, node, b, g, s, u, radii)
     _paint_outline(cv, node, b, g, s, u)

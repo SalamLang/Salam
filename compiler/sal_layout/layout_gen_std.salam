@@ -20,7 +20,7 @@ include ip "../interp/interp.salam"
 include dk "../diskcache.salam"
 
 const K_LO_GEN_FIELDS := 6
-const K_LO_GEN_SLOTS := 16
+const K_LO_GEN_SLOTS := 64
 const K_LO_CONFIG_DEPTH := 24
 const K_LO_BASE_CSS_KEY := "base"
 const K_LO_GEN_FILE := "<layout generators>"
@@ -30,6 +30,8 @@ mut g_lo_gen_reuse := false
 mut g_lo_gen_sources := Vector {} as Vector<str>
 mut g_lo_gen_outputs := Vector {} as Vector<str>
 mut g_lo_gen_next := 0
+mut g_lo_gen_ran := false
+mut g_lo_gen_users := 0
 mut g_lo_gen_shared := false
 mut g_lo_gen_loaded := false
 mut g_lo_gen_kept := false
@@ -147,6 +149,7 @@ func gen_std(
 end
 
 func gen_std_remember(source: str, output: str):
+    g_lo_gen_ran = true
     if g_lo_gen_sources.Len() < K_LO_GEN_SLOTS:
         g_lo_gen_sources.Push(str.Clone(source))
         g_lo_gen_outputs.Push(str.Clone(output))
@@ -175,12 +178,7 @@ func gen_std_parse(lgr: lg.Logger, source: str, a &: at.Ast, prog &: int): bool:
 end
 
 func gen_std_interpret(
-    lgr: lg.Logger,
-    a &: at.Ast,
-    s &: sm.Sema,
-    prog: int,
-    out &: str,
-    err &: str
+    lgr: lg.Logger, a &: at.Ast, s &: sm.Sema, prog: int, out &: str, err &: str
 ): bool:
     mut opts := ip.NewOptions()
     opts.capture = true
@@ -188,18 +186,19 @@ func gen_std_interpret(
     opts.timeout_ms = 20000
     mut vm := ip.New(lgr, "main", opts)
     _rc := ip.Run(vm, a, s, prog)
-    out = vm.out_text
+    out = ip.OutText(vm)
     fail := ip.FailText(vm)
     ok := str.Len(fail) == 0
     if not ok:
-        err = fail + vm.err_text
+        err = fail + ip.ErrText(vm)
     end
     ip.Free(vm)
     ret ok
 end
 
 func gen_std_open():
-    g_lo_gen_shared = not g_lo_gen_reuse
+    g_lo_gen_users++
+    g_lo_gen_shared = true
 end
 
 func gen_std_unload():
@@ -213,7 +212,8 @@ func gen_std_unload():
 end
 
 func gen_std_close():
-    if g_lo_gen_kept:
+    g_lo_gen_users--
+    if g_lo_gen_kept or g_lo_gen_users > 0:
         ret
     end
     gen_std_unload()
@@ -287,7 +287,9 @@ func gen_std_feed_config(h &: dk.Hash, start: str):
         each name in ["design.toml", "salam.toml"]:
             path := dir + "/" + name
             text := os.Exists(path) ? os.ReadFile(path) : ""
-            if str.Contains(text, "design") or (str.Len(text) > 0 and str.Equals(name, "design.toml")):
+            if str.Contains(
+                text, "design"
+            ) or (str.Len(text) > 0 and str.Equals(name, "design.toml")):
                 dk.Feed(h, name)
                 dk.Feed(h, text)
             end
@@ -561,6 +563,51 @@ func gen_std_finish(cx &: LoCtx, diag &: dg.Engine, a &: at.Ast):
         end
         gen_std_color_scheme(cx)
     end
+end
+
+// OpenGenerators keeps the generator package loaded until CloseGenerators, so
+// all the parts of one page are made with it.
+pub func OpenGenerators():
+    gen_std_open()
+end
+
+pub func CloseGenerators():
+    gen_std_close()
+end
+
+// GeneratorNotes gives the generator programs that are remembered and what they
+// printed, or nothing when none ran since the notes were put back.
+pub func GeneratorNotes(): str:
+    if not g_lo_gen_ran:
+        ret str.Clone("")
+    end
+    mut b := str.NewBuilder()
+    repeat g_lo_gen_sources.Len() in i:
+        dk.PutField(b, g_lo_gen_sources.Get(i))
+        dk.PutField(b, g_lo_gen_outputs.Get(i))
+    end
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+// KeepGeneratorNotes puts such notes back, so those programs do not run again.
+pub func KeepGeneratorNotes(notes: str):
+    gen_std_forget()
+    mut r := dk.Reader {}
+    r.text = notes
+    r.len = str.Len(notes)
+    until r.pos < r.len:
+        source := dk.TakeField(r)
+        output := dk.TakeField(r)
+        if r.bad:
+            break
+        end
+        gen_std_remember(source, output)
+        mem.Free(source as void*)
+        mem.Free(output as void*)
+    end
+    g_lo_gen_ran = false
 end
 
 // KeepGenerators loads the generator package with all its bodies checked, for

@@ -217,6 +217,15 @@ sh tools/bash/build-selfhost.sh --seed=/path/to/salam --output=/tmp/salam
 sh compiler/tools/bash/bootstrap.sh "$(command -v salam)"   # three stages and a fixpoint check, in build/selfhost
 ```
 
+To run the compiler on itself without the scripts, point it at this checkout's
+`std/`, since an installed release reads its own, older copy:
+
+```sh
+SALAM_STD="$PWD/std" salam build compiler/
+```
+
+Releases after 0.7.9 pick the checkout's `std/` without the variable.
+
 `build-selfhost.sh` writes `salam` into the current directory and points the
 build at this checkout's `std/`. The result has no LLVM linked in, so it
 defaults to the native backend on x86-64 and AArch64 (C elsewhere). To link LLVM in, build `libsalam_llvm.a` with

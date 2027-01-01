@@ -12,6 +12,7 @@ extern void salam_m_clear_stop(void);
 extern const char *salam_m_tokens(const char *source, const char *lang);
 extern const char *salam_m_check(const char *source, const char *path, const char *lang);
 extern const char *salam_m_detect(const char *source);
+extern int32_t salam_m_is_page(const char *source);
 extern const char *salam_m_version(void);
 
 static int booted;
@@ -57,6 +58,11 @@ char *salam_engine_check(const char *source, const char *path, const char *lang)
 char *salam_engine_detect(const char *source)
 {
     return (char *)salam_m_detect(source ? source : "");
+}
+
+int salam_engine_is_page(const char *source)
+{
+    return (int)salam_m_is_page(source ? source : "");
 }
 
 char *salam_engine_version(void)

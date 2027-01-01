@@ -19,6 +19,7 @@ import os.platform
 import os.process
 import str
 
+const HOST_FLAGS := "-ffunction-sections -fdata-sections -fvisibility=hidden"
 const SQLITE_FLAGS := "-DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION"
 
 struct Build:
@@ -118,7 +119,7 @@ func compile_program(c: Chain, b: Build, job: Job):
     if b.uses.sqlite:
         mut args := clang(c, b, job, 21)
         args.Push("-w")
-        add_words(args, SQLITE_FLAGS)
+        add_words(args, SQLITE_FLAGS + " -ffunction-sections -fdata-sections")
         compile(c, b, args, fetch_sqlite(c) + "/sqlite3.c", "sqlite3.o")
     end
 end
@@ -130,8 +131,10 @@ func compile_host(c: Chain, b: Build, job: Job):
     if c.native:
         args.Push("-Dsalam_app_main=main")
     end
+    add_words(args, HOST_FLAGS)
     compile(c, b, args, c.mobile + "/host/android/salam_host.c", "salam_host.o")
     mut common := clang(c, b, job, api)
+    add_words(common, HOST_FLAGS)
     compile(
         c, b, common, c.mobile + "/host/common/salam_host_common.c", "salam_host_common.o"
     )
@@ -170,11 +173,14 @@ func link_ndk(c: Chain, b: Build, job: Job, out: str):
         args.Push(b.obj + "/" + name)
     end
     add_words(args, "-landroid -llog -lm -ldl -Wl,--gc-sections -Wl,-z,max-page-size=16384")
+    names := b.work + "/exports.map"
+    Write(names, "{ global: JNI_On*; Java_*; local: *; };\n")
+    args.Push("-Wl,--version-script=" + names)
+    if job.MinSdk() >= 23:
+        args.Push("-Wl,--hash-style=gnu")
+    end
     if job.Has("size"):
         args.Push("-Wl,--icf=all")
-    end
-    if job.Has("strip"):
-        args.Push("-Wl,--strip-all")
     end
     Call(NdkTool(c, "clang"), args, "", NoEnv())
 end
@@ -190,6 +196,9 @@ func link_native(c: Chain, b: Build, job: Job, app: str, out: str):
             args.Push("--link-object=" + b.obj + "/" + name)
         end
     end
+    if job.Has("size"):
+        args.Push("--icf")
+    end
     args.Push("--output=" + out)
     args.Push("--log-level=warn")
     if not job.Debug():
@@ -200,9 +209,6 @@ func link_native(c: Chain, b: Build, job: Job, app: str, out: str):
         if str.EndsWith(name, ".h"):
             Drop(b.lib + "/" + name)
         end
-    end
-    if job.Has("strip") and c.ndk.Len() > 0:
-        Call(NdkTool(c, "llvm-strip"), Args(["--strip-unneeded", out]), "", NoEnv())
     end
 end
 
@@ -225,6 +231,13 @@ func BuildLibrary(c: Chain, job: Job, app: str, dir: str, abi: str): Calls:
     else:
         compile_program(c, b, job)
         link_ndk(c, b, job, lib)
+    end
+    ScanClasses(b.uses, lib)
+    if job.Has("strip"):
+        if job.Has("keep"):
+            CopyFile(lib, b.work + "/libsalamapp.so")
+        end
+        StripLibrary(lib)
     end
     println "built " + abi + "/libsalamapp.so " + SizeText(lib)
     ret b.uses

@@ -1,0 +1,807 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import audio
+import collections
+import crypto
+import ctx
+import device.soundfx
+import fs
+import gui.device
+import gui.paint
+import gui.ui
+import math
+import mem
+import os
+import pool
+import str
+
+include link "link.salam"
+include rules "rules.salam"
+include table "table.salam"
+include wire "wire.salam"
+
+const quick := 260.0
+
+mut mode := Mode.Menu
+mut me := 1
+mut board := rules.Opening()
+mut start := rules.Opening()
+mut side := 1
+mut turn := 0
+mut dice := Vector {} as Vector<int>
+mut rest := Vector {} as Vector<int>
+mut steps := Vector {} as Vector<rules.Step>
+mut queue := Vector {} as Vector<rules.Step>
+mut flight := 0.0
+mut moving := false
+mut view := table.View {}
+mut plan := table.Plan {}
+mut from_x := 0.0
+mut from_y := 0.0
+mut to_x := 0.0
+mut to_y := 0.0
+mut down_x := 0.0
+mut down_y := 0.0
+mut ready := false
+mut workers := pool.Pool {}
+mut job := ctx.Context {}
+mut asked := 0
+mut thinking := false
+mut careful := true
+mut note := ""
+mut tap := -1
+mut rattle := -1
+mut can_finish := false
+mut can_undo := false
+mut can_roll := false
+mut can_resume := false
+
+enum Mode:
+    Menu, Bot, Two, Remote
+end
+
+func spin(): int:
+    p := mem.MustAllocateZeroed(1 as u64) as u8*
+    defer mem.Free(p as void*)
+    until true:
+        crypto.RandomBytes(p as void*, 1)
+        if (p[0] as int) < 252:
+            ret (p[0] as int) % 6 + 1
+        end
+    end
+end
+
+func knock(seconds: f64, hits: int): audio.Clip:
+    mut c := audio.NewSilence(44100, 1, seconds)
+    frames := audio.FrameAt(c, seconds)
+    gap := frames / hits
+    mut noise := 12345
+    repeat frames - 1 in i:
+        noise = (noise * 1103 + 12345) % 65521
+        fade := 1.0 - ((i % gap) as f64) / (gap as f64)
+        audio.SetSample(
+            c, i, 0, ((noise as f64) / 32760.0 - 1.0) * fade * fade * fade * fade * 0.5
+        )
+    end
+    ret c
+end
+
+func local(): bool:
+    ret mode == Mode.Two or (mode != Mode.Menu and side == me)
+end
+
+func name(who: int): str:
+    if mode == Mode.Two:
+        ret who > 0 ? "White" : "Black"
+    end
+    ret who == me ? "You" : (mode == Mode.Bot ? "The phone" : "The other player")
+end
+
+func paint_board(changed: paint.Rect):
+    if plan.wide <= 0.0:
+        ret
+    end
+    element := ui.ById("board")
+    mut cv := element.StartDrawing()
+    if cv.width == 0:
+        ret
+    end
+    view.board = board
+    view.dice = dice
+    view.spent = dice.Len() - rest.Len()
+    view.side = side
+    view.flipped = mode == Mode.Remote and me < 0
+    if changed.width > 0.0:
+        cv.PushClip(changed)
+        table.Draw(cv, plan, view)
+        cv.PopClip()
+        element.FinishDrawingPart(cv, changed)
+    else:
+        table.Draw(cv, plan, view)
+        element.FinishDrawing(cv)
+    end
+end
+
+func draw():
+    paint_board(paint.Rect {})
+end
+
+func near(x: f64, y: f64): paint.Rect:
+    r := plan.radius * 1.3
+    ret paint.RectOf(x - r, y - r, r * 2.0, r * 2.0)
+end
+
+func fly_to(x: f64, y: f64):
+    a := near(view.x, view.y)
+    b := near(x, y)
+    left := math.Min(a.x, b.x)
+    top := math.Min(a.y, b.y)
+    changed := paint.RectOf(
+        left, top, math.Max(a.x, b.x) + a.width - left, math.Max(a.y, b.y) + a.height - top
+    )
+    view.x = x
+    view.y = y
+    paint_board(changed)
+end
+
+func measure():
+    r := ui.ById("board").Rect()
+    plan = table.Measure(r.width, r.height)
+    draw()
+end
+
+func spot_of(target: int): int:
+    if target == rules.off:
+        ret side > 0 ? rules.white_off : rules.black_off
+    end
+    ret target
+end
+
+func refresh():
+    view.sources.Clear()
+    view.targets.Clear()
+    over := rules.Winner(board)
+    active := local() and not moving and over == 0
+    can_roll = active and dice.Len() == 0
+    can_undo = active and steps.Len() > 0
+    can_finish = false
+    if over != 0:
+        note = name(over) + (name(over) == "You" ? " win!" : " wins!")
+    else dice.Len() == 0:
+        note = name(side) + ": roll the dice"
+    else thinking:
+        note = name(side) + " is thinking"
+    else:
+        note = name(side) + ": " + rules.Pips(board, side) + " points to go"
+    end
+    if active and dice.Len() > 0:
+        legal := rules.Legal(board, side, rest)
+        each s in legal:
+            mut known := false
+            each at in view.sources:
+                known = known or at == s.from
+            end
+            if not known:
+                view.sources.Push(s.from)
+            end
+            if s.from == view.picked:
+                view.targets.Push(spot_of(rules.Target(board, side, s.from, s.die)))
+            end
+        end
+        can_finish = legal.Len() == 0
+        if can_finish:
+            note = steps.Len() == 0 ? name(side) +
+                ": no move with these dice" : "Press Done to end the turn"
+        end
+        legal.Free()
+    end
+    draw()
+end
+
+func save(left: bool = false):
+    if mode != Mode.Bot and mode != Mode.Two:
+        ret
+    end
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "" + ((mode == Mode.Bot ? 1 : 2) + (left ? 2 : 0)) + " " + turn + " " + side)
+    each n in start:
+        str.BufAppend(b, " " + n)
+    end
+    str.BufAppend(b, " " + dice.Len())
+    each d in dice:
+        str.BufAppend(b, " " + d)
+    end
+    each s in steps:
+        str.BufAppend(b, " " + s.from + " " + s.die)
+    end
+    text := str.BufStr(b)
+    _e := fs.AtomicWrite(device.DataDir() + "/game.txt", text)
+    mem.Free(text as void*)
+end
+
+func set_start(next: Vector<int>, who: int):
+    board.Free()
+    start.Free()
+    board = next
+    start = collections.Clone(next)
+    side = who
+    dice.Clear()
+    rest.Clear()
+    steps.Clear()
+    queue.Clear()
+    moving = false
+    view.flying = 0
+    view.picked = -1
+end
+
+func tell(data: Vector<u8>):
+    if mode == Mode.Remote:
+        link.Send(data)
+    end
+    data.Free()
+end
+
+func tell_state():
+    tell(wire.State(turn, side, start))
+end
+
+func apply(s: rules.Step):
+    target := rules.Target(board, side, s.from, s.die)
+    hit := target >= 0 and board[target] == -side
+    if not rules.Move(board, side, s):
+        ret
+    end
+    less := rules.Spend(rest, s.die)
+    rest.Free()
+    rest = less
+    steps.Push(s)
+    soundfx.Play(tap, hit ? 1.0 : 0.6, 0.0, hit ? 0.8 : 1.1)
+    device.PlayEffect(hit ? device.HapticEffect.HeavyClick : device.HapticEffect.Click)
+end
+
+func launch():
+    s := queue[0]
+    view.picked = s.from
+    table.Spot(plan, view, s.from, from_x, from_y)
+    table.Landing(
+        plan, view, spot_of(rules.Target(board, side, s.from, s.die)), side, to_x, to_y
+    )
+    view.flying = side
+    view.x = from_x
+    view.y = from_y
+    flight = 0.0
+    moving = true
+    ui.OnFrame((ms: f64): fly(ms) end)
+end
+
+func land():
+    moving = false
+    view.flying = 0
+    view.picked = -1
+    s := queue.RemoveAt(0)
+    apply(s)
+    if queue.Len() > 0:
+        launch()
+        ret
+    end
+    ui.StopFrames()
+    refresh()
+    if mode == Mode.Bot and side != me:
+        finish()
+    end
+end
+
+func fly(ms: f64):
+    if not moving:
+        ret
+    end
+    flight += ms / quick
+    if flight >= 1.0:
+        land()
+        draw()
+        ret
+    end
+    k := flight * flight * (3.0 - 2.0 * flight)
+    fly_to(from_x + (to_x - from_x) * k, from_y + (to_y - from_y) * k)
+end
+
+func settle():
+    until moving:
+        land()
+    end
+end
+
+func roll_with(a: int, b: int):
+    dice.Free()
+    rest.Free()
+    dice = rules.Dice(a, b)
+    rest = collections.Clone(dice)
+    soundfx.Play(rattle, 0.8)
+    refresh()
+end
+
+func answer(run: int, found: Vector<rules.Step>, c: ctx.Context):
+    ctx.Free(c)
+    if run != asked:
+        found.Free()
+        ret
+    end
+    thinking = false
+    each s in found:
+        queue.Push(s)
+    end
+    found.Free()
+    refresh()
+    if queue.Len() > 0:
+        launch()
+    else:
+        finish()
+    end
+end
+
+func consider(run: int, b: Vector<int>, d: Vector<int>, who: int, deep: bool, c: ctx.Context):
+    found := rules.Think(b, who, d, deep, c)
+    b.Free()
+    d.Free()
+    ui.Post((): answer(run, found, c) end)
+end
+
+func stop_thinking():
+    if thinking:
+        ctx.Cancel(job)
+        thinking = false
+    end
+    asked++
+end
+
+func think():
+    stop_thinking()
+    roll_with(spin(), spin())
+    thinking = true
+    c := ctx.WithCancel(ctx.Background())
+    job = c
+    run := asked
+    b := collections.Clone(board)
+    d := collections.Clone(rest)
+    who := side
+    deep := careful
+    pool.Submit(workers, (): consider(run, b, d, who, deep, c) end)
+    refresh()
+end
+
+func finish():
+    if rules.Winner(board) == 0:
+        turn++
+        next := collections.Clone(board)
+        set_start(next, -side)
+        tell_state()
+    end
+    save()
+    refresh()
+    if mode == Mode.Bot and side != me and rules.Winner(board) == 0:
+        think()
+    end
+end
+
+func replay(upto: int):
+    mut kept := Vector {} as Vector<rules.Step>
+    repeat upto in i:
+        kept.Push(steps[i])
+    end
+    board.Free()
+    board = collections.Clone(start)
+    rest.Free()
+    rest = collections.Clone(dice)
+    steps.Clear()
+    each s in kept:
+        if rules.Move(board, side, s):
+            less := rules.Spend(rest, s.die)
+            rest.Free()
+            rest = less
+            steps.Push(s)
+        end
+    end
+    kept.Free()
+end
+
+func undo():
+    if can_undo:
+        replay(steps.Len() - 1)
+        tell(wire.Short(wire.Kind.Undo, turn, 0, 0))
+        refresh()
+    end
+end
+
+func roll():
+    if can_roll:
+        a := spin()
+        b := spin()
+        roll_with(a, b)
+        tell(wire.Short(wire.Kind.Roll, turn, a, b))
+        save()
+    end
+end
+
+func done():
+    if can_finish:
+        finish()
+    end
+end
+
+func play(from: int, at: int): bool:
+    legal := rules.Legal(board, side, rest)
+    defer legal.Free()
+    mut best := 0
+    each s in legal:
+        if s.from == from and (at == -1 or spot_of(rules.Target(board, side, from, s.die)) == at):
+            if best == 0 or (at == -1 ? s.die > best : s.die < best):
+                best = s.die
+            end
+        end
+    end
+    if best == 0:
+        ret false
+    end
+    s := rules.Step { from = from, die = best }
+    apply(s)
+    tell(wire.Short(wire.Kind.Move, turn, from, best))
+    save()
+    ret true
+end
+
+func press():
+    e := ui.CurrentEvent()
+    if view.picked >= 0 or moving:
+        ret
+    end
+    area := table.DiceArea(plan)
+    if can_roll and e.local_x >= area.x and e.local_y >= area.y and e.local_y <= area.y +
+        area.height:
+        roll()
+        ret
+    end
+    at := table.Hit(plan, view, e.local_x, e.local_y)
+    each source in view.sources:
+        if source == at:
+            ui.ById("board").CapturePointer()
+            view.picked = at
+            view.flying = side
+            view.x = e.local_x
+            view.y = e.local_y
+            down_x = e.local_x
+            down_y = e.local_y
+            refresh()
+            ret
+        end
+    end
+end
+
+func drag():
+    if view.picked >= 0 and not moving:
+        e := ui.CurrentEvent()
+        fly_to(e.local_x, e.local_y)
+    end
+end
+
+func drop(keep: bool):
+    if view.picked < 0 or moving:
+        ret
+    end
+    e := ui.CurrentEvent()
+    from := view.picked
+    view.picked = -1
+    view.flying = 0
+    if keep:
+        gone := (e.local_x - down_x) * (e.local_x - down_x) +
+            (e.local_y - down_y) * (e.local_y - down_y)
+        _ok := play(from, gone < 64.0 ? -1 : table.Hit(plan, view, e.local_x, e.local_y))
+    end
+    refresh()
+end
+
+func heard(data: Vector<u8>):
+    m := wire.Read(data)
+    data.Free()
+    settle()
+    if m.kind == wire.Kind.State:
+        if m.turn > turn:
+            turn = m.turn
+            set_start(collections.Clone(m.board), m.side)
+        end
+    else m.turn == (turn & 127) and side != me:
+        switch m.kind:
+            wire.Kind.Roll:
+                if dice.Len() == 0 and m.a >= 1 and m.a <= 6 and m.b >= 1 and m.b <= 6:
+                    roll_with(m.a, m.b)
+                end
+                break
+            end
+            wire.Kind.Move:
+                legal := rules.Legal(board, side, rest)
+                each s in legal:
+                    if s.from == m.a and s.die == m.b:
+                        queue.Push(s)
+                        break
+                    end
+                end
+                legal.Free()
+                if queue.Len() > 0:
+                    launch()
+                end
+                break
+            end
+            wire.Kind.Undo:
+                if steps.Len() > 0:
+                    replay(steps.Len() - 1)
+                end
+                break
+            end
+            else: break end
+        end
+    end
+    m.board.Free()
+    refresh()
+end
+
+func joined():
+    if not link.Joined():
+        refresh()
+        ret
+    end
+    tell_state()
+    if side == me and dice.Len() > 0:
+        tell(wire.Short(wire.Kind.Roll, turn, dice[0], dice[1]))
+        each s in steps:
+            tell(wire.Short(wire.Kind.Move, turn, s.from, s.die))
+        end
+    end
+    refresh()
+end
+
+func begin(next: Mode, who: int):
+    stop_thinking()
+    ui.StopFrames()
+    mode = next
+    me = who
+    turn = 1
+    set_start(rules.Opening(), 1)
+    _s := soundfx.Start()
+    save()
+    refresh()
+end
+
+func again():
+    last := turn
+    begin(mode, me)
+    if mode == Mode.Remote:
+        turn = last + 1
+        tell_state()
+    end
+end
+
+func leave():
+    save(true)
+    can_resume = can_resume or mode != Mode.Remote
+    stop_thinking()
+    ui.StopFrames()
+    link.Leave()
+    mode = Mode.Menu
+    note = ""
+    soundfx.Stop()
+end
+
+func meet(as_host: bool):
+    begin(Mode.Remote, as_host ? 1 : -1)
+    if not as_host:
+        turn = 0
+    end
+    if not link.Begin(
+        as_host, (data: Vector<u8>): heard(data) end, (): joined() end
+    ):
+        mode = Mode.Menu
+        note = "Bluetooth games need Android, iOS or Linux."
+    end
+end
+
+func resume(asked_for: bool):
+    text := os.ReadFile(device.DataDir() + "/game.txt")
+    parts := text.Split(" ")
+    if parts.Len() < 32:
+        ret
+    end
+    mut saved := Vector {} as Vector<int>
+    mut white := 0
+    mut black := 0
+    repeat 28 in i:
+        n := parts[i + 3].ToInt()
+        saved.Push(n)
+        white += i < 24 ? (n > 0 ? n : 0) : (i % 2 == 0 ? n : 0)
+        black += i < 24 ? (n < 0 ? -n : 0) : (i % 2 == 1 ? n : 0)
+    end
+    if white != 15 or black != 15:
+        saved.Free()
+        ret
+    end
+    can_resume = true
+    kind := parts[0].ToInt()
+    if kind > 2 and not asked_for:
+        saved.Free()
+        ret
+    end
+    mode = kind % 2 == 1 ? Mode.Bot : Mode.Two
+    me = 1
+    turn = parts[1].ToInt()
+    set_start(saved, parts[2] == "-1" ? -1 : 1)
+    n := parts[31].ToInt()
+    if n >= 2 and parts.Len() >= 32 + n and side * (mode == Mode.Bot ? 1 : side) > 0:
+        dice.Free()
+        rest.Free()
+        dice = rules.Dice(parts[32].ToInt(), parts[33].ToInt())
+        rest = collections.Clone(dice)
+        mut i := 32 + n
+        until i + 1 < parts.Len():
+            steps.Push(rules.Step { from = parts[i].ToInt(), die = parts[i + 1].ToInt() })
+            i += 2
+        end
+        replay(steps.Len())
+    end
+    _s := soundfx.Start()
+    refresh()
+    if mode == Mode.Bot and side != me and rules.Winner(board) == 0:
+        think()
+    end
+end
+
+func open():
+    if ready:
+        ret
+    end
+    ready = true
+    workers = pool.New(1, 4)
+    tap = soundfx.Add(knock(0.05, 1))
+    rattle = soundfx.Add(knock(0.35, 5))
+    device.OnChange((): link.Changed() end)
+    ui.ById("board").OnResize((): measure() end)
+    ui.OnPause((): save() soundfx.Pause() end)
+    ui.OnResume((): soundfx.Resume() end)
+    resume(false)
+end
+
+component Key(id: str, label: str, tap: func (), off: bool = false):
+    button:
+        id = id
+        padding = 10, 16
+        radius = 10
+        border = 1, "solid", "#8a5a36"
+        background = "#5b3a24"
+        color = "#f6ecd8"
+        hover background = "#6f472c"
+        disabled = off
+        disabled opacity = 0.45
+        click = tap
+        content = label
+    end
+end
+
+component Game:
+    on mount:
+        open()
+    end
+    box:
+        height = 100vh
+        layout = "column"
+        background = "#1c1410"
+        color = "#f6ecd8"
+        if mode == Mode.Menu:
+            box:
+                padding = 24
+                gap = 12
+                heading:
+                    size = 1
+                    content = "Backgammon"
+                end
+                if can_resume:
+                    Key:
+                        id = "continue"
+                        label = "Continue"
+                        tap = (): resume(true) end
+                    end
+                end
+                Key:
+                    id = "bot"
+                    label = "Play against the phone"
+                    tap = (): begin(Mode.Bot, 1) end
+                end
+                Key:
+                    id = "two"
+                    label = "Two players, one phone"
+                    tap = (): begin(Mode.Two, 1) end
+                end
+                Key:
+                    id = "host"
+                    label = "Open a table over Bluetooth"
+                    tap = (): meet(true) end
+                end
+                Key:
+                    id = "join"
+                    label = "Join a table over Bluetooth"
+                    tap = (): meet(false) end
+                end
+                paragraph:
+                    id = "message"
+                    content = note
+                end
+            end
+        else:
+            box:
+                layout = "row"
+                align = "center"
+                gap = 8
+                padding = 6, 10
+                Key:
+                    id = "menu"
+                    label = "Menu"
+                    tap = leave
+                end
+                Key:
+                    id = "new"
+                    label = "New game"
+                    tap = again
+                end
+                paragraph:
+                    id = "note"
+                    grow = 1
+                    content = note + (mode == Mode.Remote ? " (" + link.Status() + ")" : "")
+                end
+                Key:
+                    id = "undo"
+                    label = "Undo"
+                    tap = undo
+                    off = not can_undo
+                end
+                Key:
+                    id = "roll"
+                    label = "Roll"
+                    tap = roll
+                    off = not can_roll
+                end
+                Key:
+                    id = "done"
+                    label = "Done"
+                    tap = done
+                    off = not can_finish
+                end
+            end
+            canvas:
+                id = "board"
+                width = 100%
+                height = 0
+                grow = 1
+                touch action = "none"
+                pointer down = press
+                pointer move = drag
+                pointer up = (): drop(true) end
+                pointer cancel = (): drop(false) end
+            end
+        end
+    end
+end
+
+page:
+    title = "Backgammon"
+    safe_area = "fixed"
+    padding = 0
+    Game: end
+end

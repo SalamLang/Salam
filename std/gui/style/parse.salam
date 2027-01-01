@@ -17,6 +17,12 @@ import str
 import mem
 import gui.color
 
+struct _Calc:
+    pub len: Len = Len {}
+    pub num: f64 = 0.0
+    pub plain: bool = true
+end
+
 func _norm_text(text: str): str:
     mut b := str.NewBuilder()
     defer str.BufFree(b)
@@ -329,7 +335,143 @@ func _len_neg(l: Len): bool:
     ret neg and not pos
 end
 
+func _len_mix(a &: Len, b: Len, k: f64): bool:
+    if b.vw != 0.0 or b.vh != 0.0:
+        if (a.vw != 0.0 or a.vh != 0.0) and a.viewport != b.viewport:
+            ret false
+        end
+        a.viewport = b.viewport
+    end
+    a.px += b.px * k
+    a.pct += b.pct * k
+    a.em += b.em * k
+    a.rem += b.rem * k
+    a.vw += b.vw * k
+    a.vh += b.vh * k
+    a.vmin += b.vmin * k
+    a.vmax += b.vmax * k
+    a.fr += b.fr * k
+    ret true
+end
+
+func _calc_atom(t: str, out &: _Calc): bool:
+    n := t.Len()
+    if n > 2 and t.EndsWith(")") and (t.StartsWith("(") or t.StartsWith("calc(")):
+        from := t.StartsWith("(") ? 1 : 5
+        inner := t.Substr(from, n - from - 1)
+        ok := _calc_sum(inner, out)
+        mem.Free(inner as void*)
+        ret ok
+    end
+    mut v := 0.0
+    mut unit := ""
+    if not _quantity(t, v, unit):
+        ret false
+    end
+    out = _Calc {}
+    if unit == "":
+        out.num = v
+        ret true
+    end
+    out.plain = false
+    ret unit != "fr" and _len_add(out.len, v, unit)
+end
+
+func _calc_sum(t: str, out &: _Calc): bool:
+    mut toks := _tokens(t)
+    defer _free_list(toks)
+    if toks.Len() % 2 == 0:
+        ret false
+    end
+    mut sum := _Calc {}
+    mut term := _Calc {}
+    if not _calc_atom(toks.Get(0), term):
+        ret false
+    end
+    mut sign := 1.0
+    mut i := 1
+    until i <= toks.Len():
+        op := i < toks.Len() ? toks.Get(i) : "+"
+        if op == "+" or op == "-":
+            if term.plain and not sum.plain:
+                sum.len.px += sign * term.num
+            else term.plain:
+                sum.num += sign * term.num
+            else:
+                sum.len.px += sum.num
+                sum.num = 0.0
+                sum.plain = false
+                if not _len_mix(sum.len, term.len, sign):
+                    ret false
+                end
+            end
+            if i == toks.Len():
+                break
+            end
+            sign = op == "-" ? -1.0 : 1.0
+            if not _calc_atom(toks.Get(i + 1), term):
+                ret false
+            end
+        else op == "*" or op == "/":
+            mut rhs := _Calc {}
+            if not _calc_atom(toks.Get(i + 1), rhs):
+                ret false
+            end
+            if op == "/":
+                if not rhs.plain or rhs.num == 0.0:
+                    ret false
+                end
+                rhs.num = 1.0 / rhs.num
+            end
+            if not rhs.plain and not term.plain:
+                ret false
+            end
+            k := rhs.plain ? rhs.num : term.num
+            if term.plain and rhs.plain:
+                term.num *= k
+            else:
+                base := term.plain ? rhs.len : term.len
+                mut scaled := Len {}
+                _ := _len_mix(scaled, base, k)
+                term.len = scaled
+                term.num = 0.0
+                term.plain = false
+            end
+        else:
+            ret false
+        end
+        i += 2
+    end
+    out = sum
+    ret true
+end
+
+func _parse_calc(t: str, percent: bool, l &: Len, err &: str): bool:
+    mut c := _Calc {}
+    if not _calc_atom(t, c):
+        err = "'" + t + "' is not a length"
+        ret false
+    end
+    if c.plain:
+        c.len.px = c.num
+    end
+    if c.len.pct != 0.0 and not percent:
+        err = "a percent is not allowed here"
+        ret false
+    end
+    l = c.len
+    ret true
+end
+
 func _parse_len(t: str, fr: bool, percent: bool, l &: Len, err &: str): bool:
+    if t.StartsWith("calc(") and t.EndsWith(")"):
+        mut parts := _tokens(t)
+        one := parts.Len() == 1
+        _free_list(parts)
+        if one:
+            ret _parse_calc(t, percent, l, err)
+        end
+    end
     mut toks := _tokens(t)
     defer _free_list(toks)
     if toks.Len() == 0:
@@ -1354,7 +1496,9 @@ func _parse_value(prop: int, text: str, out &: Value, err &: str): bool:
         ret _fail(info, text, "the value is empty", err)
     end
     if _is_quoted(t) and not _has(info, ITEM_STR):
-        t = _norm_text(_unquote(t))
+        inner := _unquote(t)
+        t = _norm_text(inner)
+        mem.Free(inner as void*)
         if t == "":
             ret _fail(info, text, "the value is empty", err)
         end

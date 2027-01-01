@@ -1,0 +1,307 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package layout
+
+import str
+import os
+
+include co "../sal_core.salam"
+
+g_lo_small_names := [
+    "salamWsTouch", "salamWsHtml", "salamWsUrl", "salamWsCss", "salamWsJson", "salamWsSvg",
+    "salamWsStyle", "__salam_bind", "__salam_invalidate"
+]
+
+g_lo_small_markup := [
+    "<select", "<option", "<details", "<dialog", "<canvas", "<!--salam", " data-key=", " key="
+]
+
+func sm_view_name(word: str): bool:
+    mut from := 0
+    each head in ["__salam_view_", "__salam_init_", "__salam_ws_", "__salam_ov_"]:
+        if str.StartsWith(word, head):
+            from = str.Len(head)
+        end
+    end
+    if from == 0 or from == str.Len(word):
+        ret false
+    end
+    repeat str.Len(word) - from in i:
+        c := byte_at(word, from + i)
+        if c < 48 or c > 57:
+            ret false
+        end
+    end
+    ret true
+end
+
+func sm_known_names(page: str, head: str): bool:
+    n := str.Len(page)
+    mut p := 0
+    until true:
+        q := str.IndexFrom(page, head, p)
+        if q < 0:
+            ret true
+        end
+        mut e := q
+        until e < n and byte_at(page, e) != 45 and (lo_pr_name_byte(
+            byte_at(page, e)
+        ) or byte_at(page, e) == 36):
+            e++
+        end
+        word := str.Substr(page, q, e - q)
+        mut known := sm_view_name(word) or str.StartsWith(word, "salamWsHas__") or str.StartsWith(
+            word, "salamWsVal__"
+        )
+        each name in g_lo_small_names:
+            if str.Equals(name, word):
+                known = true
+            end
+        end
+        if not known:
+            ret false
+        end
+        p = e
+    end
+end
+
+func sm_lines(text: str, name: str, keep: bool): str:
+    open := "//<" + name + "\n"
+    close := "//>" + name + "\n"
+    mut out := ""
+    mut p := 0
+    until true:
+        q := str.IndexFrom(text, open, p)
+        if q < 0:
+            ret out + str.Substr(text, p, str.Len(text) - p)
+        end
+        from := q + str.Len(open)
+        last := str.IndexFrom(text, close, from)
+        out += str.Substr(text, p, q - p)
+        if keep:
+            out += str.Substr(text, from, last - from)
+        end
+        p = last + str.Len(close)
+    end
+end
+
+// SmallRuntimeFits tells if the page can run on the small runtime: every view
+// stands alone in the document and none of them holds rows, lists of options,
+// instances or saved values. 'page' is the page script without a runtime.
+pub func SmallRuntimeFits(page: str): bool:
+    if g_lo_wi_kind.Len() == 0 or RoutesActive() or LazyActive() or HookCount() > 0:
+        ret false
+    end
+    if g_lo_wi_follow.Len() > 0 or g_lo_ws_moves.Len() > 0 or g_lo_env_injected or str.Len(
+        g_lo_dev_names
+    ) > 0 or str.Len(
+        os.Env("SALAM_UI_TRACE")
+    ) > 0:
+        ret false
+    end
+    each kind in g_lo_wi_kind:
+        if kind == WS_MULTI:
+            ret false
+        end
+    end
+    each part in g_lo_small_markup:
+        if str.Contains(page, part):
+            ret false
+        end
+    end
+    ret sm_known_names(page, "salamWs") and sm_known_names(page, "__salam_")
+end
+
+// SmallRuntimeFields tells if a page draws fields that people type in.
+pub func SmallRuntimeFields(page: str): bool:
+    ret str.Contains(page, "<input") or str.Contains(page, "<textarea")
+end
+
+// SmallRuntime draws each view between its two markers and, on a change, moves
+// the new markup into the nodes that are already there. Nodes pair up in order
+// by name and id. 'fields' adds the lines that set what a field shows.
+pub func SmallRuntime(views: Vector<str>, inits: Vector<str>, outside: bool, fields: bool): str:
+    mut list := ""
+    mut starts := ""
+    each i, view in views:
+        list += (i > 0 ? ", " : "") + view
+    end
+    mut any := false
+    each i, init in inits:
+        starts += (i > 0 ? ", " : "") + init
+        if not str.Equals(init, "null"):
+            any = true
+        end
+    end
+    mut s := "var __salam_views = [" + list + "];\n"
+    if any:
+        s += "var __salam_inits = [" + starts + "];\n"
+    end
+    s += `var __salam_marks = {};
+var __salam_last = [];
+var __salam_dirty = [];
+var __salam_again = 0;
+`
+    s += ws_escape_js()
+    if g_lo_ws_std:
+        s += StyleRuntimeJsFor()
+    end
+    s += sm_lines(`function salamWsTouch() {
+    if (!__salam_dirty.length) {
+        Promise.resolve().then(__salam_flush);
+    }
+    for (var i = 0; i < arguments.length; i++) {
+        if (__salam_dirty.indexOf(arguments[i]) < 0) {
+            __salam_dirty.push(arguments[i]);
+        }
+    }
+}
+function __salam_flush() {
+    var list = __salam_dirty;
+    __salam_dirty = [];
+    list.forEach(__salam_render);
+    __salam_again = __salam_dirty.length ? __salam_again + 1 : 0;
+    if (__salam_again > 100) {
+        console.warn("salam: the page state kept changing while rendering, further renders are skipped");
+        __salam_dirty = [];
+    }
+}
+function __salam_kids(p, o, e, n) {
+    var x, next;
+    while (n) {
+        next = n.nextSibling;
+        x = o;
+        while (x && x !== e && (x.nodeName !== n.nodeName || x.id !== n.id)) {
+            x = x.nextSibling;
+        }
+        if (x && x !== e) {
+            o = __salam_clear(p, o, x).nextSibling;
+            __salam_patch(x, n);
+        } else {
+            p.insertBefore(n, o);
+        }
+        n = next;
+    }
+    __salam_clear(p, o, e);
+}
+function __salam_clear(p, o, e) {
+    var next;
+    while (o !== e) {
+        next = o.nextSibling;
+        p.removeChild(o);
+        o = next;
+    }
+    return e;
+}
+//<fields
+function __salam_field(o, name, v) {
+    if (o.nodeName !== "INPUT") {
+        return;
+    }
+    if (name === "checked") {
+        o.checked = v !== null;
+    } else if (name === "value" && o.value !== (v || "")) {
+        o.value = v || "";
+    }
+}
+//>fields
+function __salam_patch(o, n) {
+    var a = n.attributes, i, name;
+    if (!a) {
+        if (o.data !== n.data) {
+            o.data = n.data;
+        }
+        return;
+    }
+    for (i = 0; i < a.length; i++) {
+        if (o.getAttribute(a[i].name) !== a[i].value) {
+            o.setAttribute(a[i].name, a[i].value);
+//<fields
+            __salam_field(o, a[i].name, a[i].value);
+//>fields
+        }
+    }
+    a = o.attributes;
+    for (i = a.length - 1; i >= 0; i--) {
+        name = a[i].name;
+        if (!n.hasAttribute(name)) {
+            o.removeAttribute(name);
+//<fields
+            __salam_field(o, name, null);
+//>fields
+        }
+    }
+//<fields
+    var text = o.nodeName === "TEXTAREA" && o.defaultValue !== n.defaultValue ? n.value : null;
+//>fields
+    __salam_kids(o, o.firstChild, null, n.firstChild);
+//<fields
+    if (text !== null) {
+        o.value = text;
+    }
+//>fields
+}
+function __salam_render(i) {
+    var s = __salam_marks["salam:" + i], e = __salam_marks["/salam:" + i], t, h = "";
+    if (!s || !e) {
+        return;
+    }
+    try {
+        h = __salam_views[i]();
+    } catch (x) {
+        console.error(x);
+    }
+    if (h === __salam_last[i]) {
+        return;
+    }
+    __salam_last[i] = h;
+    t = document.createElement("template");
+    t.innerHTML = h;
+    __salam_kids(s.parentNode, s.nextSibling, e, t.content.firstChild);
+}
+(function () {
+    var w = document.createTreeWalker(document, 128), c;
+    while ((c = w.nextNode())) {
+        __salam_marks[c.data] = c;
+    }
+})();
+`, "fields", fields)
+    if any:
+        s += `__salam_views.forEach(function (_view, i) {
+    try {
+        if (__salam_inits[i]) {
+            __salam_inits[i]();
+        }
+    } catch (x) {
+        console.error(x);
+    }
+    __salam_render(i);
+});
+`
+    else:
+        s += `__salam_views.forEach(function (_view, i) {
+    __salam_render(i);
+});
+`
+    end
+    if outside:
+        s += `window.__salam_invalidate = function () {
+    __salam_views.forEach(function (_view, i) {
+        salamWsTouch(i);
+    });
+};
+`
+    end
+    ret s
+end

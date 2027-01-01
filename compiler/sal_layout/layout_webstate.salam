@@ -1845,6 +1845,10 @@ func ws_view_source(
                     body += ws_take("salamWsUrl(\"\" + " + dn + ")")
                     break
                 end
+                SL_CLASS:
+                    body += ws_add("\"\" + " + dn)
+                    break
+                end
                 SL_STD:
                     wu.std = true
                     g_lo_ws_std = true
@@ -2459,6 +2463,190 @@ function __salam_hk_tick() {
 `
 end
 
+// ws_escape_js is the part of the page runtime that makes a state value safe to
+// write in markup. The small runtime in layout_webstate_small.salam shares it.
+func ws_escape_js(): str:
+    ret `function salamWsHtml(s) {
+    s = String(s);
+    if (!/[&<>"'\u0001\u0003\u0004]/.test(s)) {
+        return s;
+    }
+    return s.replace(/[&<>"'\u0001\u0003\u0004]/g, function (c) {
+        return c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : c === "\"" ? "&quot;" : c === "'" ? "&#39;" : "&#" + c.charCodeAt(0) + ";";
+    });
+}
+function salamWsUrl(s) {
+    var t = String(s).replace(/[\u0000- ]/g, "").toLowerCase();
+    return /^(javascript|vbscript):/.test(t) || (/^data:/.test(t) && !/^data:image\/(png|jpeg|gif|webp|avif)[;,]/.test(t)) ? "#" : salamWsHtml(s);
+}
+function salamWsJson(s) {
+    return String(s).replace(/[\u0001\u0003\u0004]/g, "").replace(/[<>&]/g, function (c) {
+        return c === "<" ? "\\u003c" : c === ">" ? "\\u003e" : "\\u0026";
+    });
+}
+function salamWsSvg(s) {
+    s = String(s);
+    var VOIDS = "|img|image|input|link|meta|base|embed|frame|source|track|area|col|param|wbr|hr|br|";
+    var BLOCKED = "|script|foreignobject|iframe|object|embed|style|link|meta|base|form|input|textarea|button|select|option|audio|video|img|image|frame|frameset|noscript|template|";
+    var nameRe = /[A-Za-z0-9\-_:.]/, sp = /[ \t\n\r\f]/;
+    var out = "", depth = 0, i = 0, n = s.length;
+    function badUrl(v) {
+        var t = v.replace(/[\u0000- ]/g, "").toLowerCase();
+        return /^(javascript|vbscript|data):/.test(t);
+    }
+    function esc(v) {
+        return v.replace(/[&"<>]/g, function (c) {
+            return c === "&" ? "&amp;" : c === "\"" ? "&quot;" : c === "<" ? "&lt;" : "&gt;";
+        });
+    }
+    function skipBlock(lname, from) {
+        var k = from;
+        while (k < n) {
+            if (s.charAt(k) === "<" && s.charAt(k + 1) === "/") {
+                var j = k + 2;
+                while (j < n && nameRe.test(s.charAt(j))) {
+                    j++;
+                }
+                if (s.slice(k + 2, j).toLowerCase() === lname) {
+                    while (j < n && s.charAt(j) !== ">") {
+                        j++;
+                    }
+                    return j < n ? j + 1 : n;
+                }
+            }
+            k++;
+        }
+        return n;
+    }
+    while (i < n) {
+        var c = s.charAt(i);
+        if (c === ">") {
+            out += "&gt;";
+            i++;
+            continue;
+        }
+        if (c !== "<") {
+            out += c;
+            i++;
+            continue;
+        }
+        if (s.substr(i, 4) === "<!--") {
+            var e = s.indexOf("-->", i + 4);
+            i = e < 0 ? n : e + 3;
+            continue;
+        }
+        if (s.charAt(i + 1) === "!" || s.charAt(i + 1) === "?") {
+            var e2 = s.indexOf(">", i + 1);
+            i = e2 < 0 ? n : e2 + 1;
+            continue;
+        }
+        var closing = s.charAt(i + 1) === "/";
+        var j = closing ? i + 2 : i + 1, from = j;
+        while (j < n && nameRe.test(s.charAt(j))) {
+            j++;
+        }
+        if (j === from) {
+            out += "&lt;";
+            i++;
+            continue;
+        }
+        var name = s.slice(from, j), lname = name.toLowerCase(), attrs = [], selfClose = false;
+        while (j < n && s.charAt(j) !== ">") {
+            var ch = s.charAt(j);
+            if (sp.test(ch)) {
+                j++;
+                continue;
+            }
+            if (ch === "/") {
+                selfClose = true;
+                j++;
+                continue;
+            }
+            selfClose = false;
+            var af = j;
+            while (j < n && !sp.test(s.charAt(j)) && "=>/".indexOf(s.charAt(j)) < 0) {
+                j++;
+            }
+            var an = s.slice(af, j);
+            while (j < n && sp.test(s.charAt(j))) {
+                j++;
+            }
+            if (s.charAt(j) === "=") {
+                j++;
+                while (j < n && sp.test(s.charAt(j))) {
+                    j++;
+                }
+                var v = "";
+                if (s.charAt(j) === "\"" || s.charAt(j) === "'") {
+                    var q = s.charAt(j), vf = j + 1;
+                    j++;
+                    while (j < n && s.charAt(j) !== q) {
+                        j++;
+                    }
+                    v = s.slice(vf, j);
+                    if (j < n) {
+                        j++;
+                    }
+                } else {
+                    var vf2 = j;
+                    while (j < n && !sp.test(s.charAt(j)) && s.charAt(j) !== ">") {
+                        j++;
+                    }
+                    v = s.slice(vf2, j);
+                }
+                attrs.push([an, v, true]);
+            } else if (an.length) {
+                attrs.push([an, "", false]);
+            }
+        }
+        var after = j < n ? j + 1 : n;
+        if (BLOCKED.indexOf("|" + lname + "|") >= 0) {
+            i = (closing || selfClose || VOIDS.indexOf("|" + lname + "|") >= 0) ? after : skipBlock(lname, after);
+            continue;
+        }
+        if (closing) {
+            if (lname === "svg") {
+                if (depth === 0) {
+                    i = after;
+                    continue;
+                }
+                depth--;
+            }
+            out += "</" + name + ">";
+            i = after;
+            continue;
+        }
+        if (lname === "svg" && !selfClose) {
+            depth++;
+        }
+        out += "<" + name;
+        for (var a = 0; a < attrs.length; a++) {
+            var al = attrs[a][0].toLowerCase();
+            if (!al.length || al.indexOf("on") === 0) {
+                continue;
+            }
+            if ((al === "href" || /:href$/.test(al) || al === "src" || al === "action" || al === "formaction") && badUrl(attrs[a][1])) {
+                continue;
+            }
+            if (al === "attributename" && /^on|href$/.test(attrs[a][1].trim().toLowerCase())) {
+                continue;
+            }
+            if (al === "style" && attrs[a][1].toLowerCase().indexOf("url(") >= 0) {
+                continue;
+            }
+            out += " " + attrs[a][0] + (attrs[a][2] ? "=\"" + esc(attrs[a][1]) + "\"" : "");
+        }
+        out += selfClose ? "/>" : ">";
+        i = after;
+    }
+    return out;
+}
+function salamWsCss(s) {
+    return salamWsHtml(String(s).replace(/[;{}<>\r\n]/g, ""));
+}
+`
+end
+
 pub func WebStateCount(): int:
     ret g_lo_wi_mark.Len()
 end
@@ -2472,7 +2660,7 @@ pub func WebStateIds(): Vector<str>:
 end
 
 pub func WebStateCss(): str:
-    ret g_lo_ws_css
+    ret g_lo_ws_css + g_lo_ws_fold_css
 end
 
 pub func PrepareWebState(log: lg.Logger, pack: lp.Langpack, a &: at.Ast, prog: int, file: str): int:
@@ -2876,6 +3064,7 @@ function salamWsKept() {
     }
     u[b.n] = { k: b.k, g: __salam_srv };
 }
+//<server
 window.__salam_server_called = function () {
     if (!__salam_binding && !__salam_busy) {
         __salam_srv++;
@@ -2886,6 +3075,7 @@ window.__salam_server_failed = function () {
         __salam_binding.failed = true;
     }
 };
+//>server
 var __salam_busy = 0;
 //<served
 function __salam_strip(list) {
@@ -2927,185 +3117,9 @@ function __salam_check(i, s, e, fresh) {
     }
 }
 //>served
-function salamWsHtml(s) {
-    s = String(s);
-    if (!/[&<>"'\u0001\u0003\u0004]/.test(s)) {
-        return s;
-    }
-    return s.replace(/[&<>"'\u0001\u0003\u0004]/g, function (c) {
-        return c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : c === "\"" ? "&quot;" : c === "'" ? "&#39;" : "&#" + c.charCodeAt(0) + ";";
-    });
-}
-function salamWsUrl(s) {
-    var t = String(s).replace(/[\u0000- ]/g, "").toLowerCase();
-    return /^(javascript|vbscript):/.test(t) || (/^data:/.test(t) && !/^data:image\/(png|jpeg|gif|webp|avif)[;,]/.test(t)) ? "#" : salamWsHtml(s);
-}
-function salamWsJson(s) {
-    return String(s).replace(/[\u0001\u0003\u0004]/g, "").replace(/[<>&]/g, function (c) {
-        return c === "<" ? "\\u003c" : c === ">" ? "\\u003e" : "\\u0026";
-    });
-}
-function salamWsSvg(s) {
-    s = String(s);
-    var VOIDS = "|img|image|input|link|meta|base|embed|frame|source|track|area|col|param|wbr|hr|br|";
-    var BLOCKED = "|script|foreignobject|iframe|object|embed|style|link|meta|base|form|input|textarea|button|select|option|audio|video|img|image|frame|frameset|noscript|template|";
-    var nameRe = /[A-Za-z0-9\-_:.]/, sp = /[ \t\n\r\f]/;
-    var out = "", depth = 0, i = 0, n = s.length;
-    function badUrl(v) {
-        var t = v.replace(/[\u0000- ]/g, "").toLowerCase();
-        return /^(javascript|vbscript|data):/.test(t);
-    }
-    function esc(v) {
-        return v.replace(/[&"<>]/g, function (c) {
-            return c === "&" ? "&amp;" : c === "\"" ? "&quot;" : c === "<" ? "&lt;" : "&gt;";
-        });
-    }
-    function skipBlock(lname, from) {
-        var k = from;
-        while (k < n) {
-            if (s.charAt(k) === "<" && s.charAt(k + 1) === "/") {
-                var j = k + 2;
-                while (j < n && nameRe.test(s.charAt(j))) {
-                    j++;
-                }
-                if (s.slice(k + 2, j).toLowerCase() === lname) {
-                    while (j < n && s.charAt(j) !== ">") {
-                        j++;
-                    }
-                    return j < n ? j + 1 : n;
-                }
-            }
-            k++;
-        }
-        return n;
-    }
-    while (i < n) {
-        var c = s.charAt(i);
-        if (c === ">") {
-            out += "&gt;";
-            i++;
-            continue;
-        }
-        if (c !== "<") {
-            out += c;
-            i++;
-            continue;
-        }
-        if (s.substr(i, 4) === "<!--") {
-            var e = s.indexOf("-->", i + 4);
-            i = e < 0 ? n : e + 3;
-            continue;
-        }
-        if (s.charAt(i + 1) === "!" || s.charAt(i + 1) === "?") {
-            var e2 = s.indexOf(">", i + 1);
-            i = e2 < 0 ? n : e2 + 1;
-            continue;
-        }
-        var closing = s.charAt(i + 1) === "/";
-        var j = closing ? i + 2 : i + 1, from = j;
-        while (j < n && nameRe.test(s.charAt(j))) {
-            j++;
-        }
-        if (j === from) {
-            out += "&lt;";
-            i++;
-            continue;
-        }
-        var name = s.slice(from, j), lname = name.toLowerCase(), attrs = [], selfClose = false;
-        while (j < n && s.charAt(j) !== ">") {
-            var ch = s.charAt(j);
-            if (sp.test(ch)) {
-                j++;
-                continue;
-            }
-            if (ch === "/") {
-                selfClose = true;
-                j++;
-                continue;
-            }
-            selfClose = false;
-            var af = j;
-            while (j < n && !sp.test(s.charAt(j)) && "=>/".indexOf(s.charAt(j)) < 0) {
-                j++;
-            }
-            var an = s.slice(af, j);
-            while (j < n && sp.test(s.charAt(j))) {
-                j++;
-            }
-            if (s.charAt(j) === "=") {
-                j++;
-                while (j < n && sp.test(s.charAt(j))) {
-                    j++;
-                }
-                var v = "";
-                if (s.charAt(j) === "\"" || s.charAt(j) === "'") {
-                    var q = s.charAt(j), vf = j + 1;
-                    j++;
-                    while (j < n && s.charAt(j) !== q) {
-                        j++;
-                    }
-                    v = s.slice(vf, j);
-                    if (j < n) {
-                        j++;
-                    }
-                } else {
-                    var vf2 = j;
-                    while (j < n && !sp.test(s.charAt(j)) && s.charAt(j) !== ">") {
-                        j++;
-                    }
-                    v = s.slice(vf2, j);
-                }
-                attrs.push([an, v, true]);
-            } else if (an.length) {
-                attrs.push([an, "", false]);
-            }
-        }
-        var after = j < n ? j + 1 : n;
-        if (BLOCKED.indexOf("|" + lname + "|") >= 0) {
-            i = (closing || selfClose || VOIDS.indexOf("|" + lname + "|") >= 0) ? after : skipBlock(lname, after);
-            continue;
-        }
-        if (closing) {
-            if (lname === "svg") {
-                if (depth === 0) {
-                    i = after;
-                    continue;
-                }
-                depth--;
-            }
-            out += "</" + name + ">";
-            i = after;
-            continue;
-        }
-        if (lname === "svg" && !selfClose) {
-            depth++;
-        }
-        out += "<" + name;
-        for (var a = 0; a < attrs.length; a++) {
-            var al = attrs[a][0].toLowerCase();
-            if (!al.length || al.indexOf("on") === 0) {
-                continue;
-            }
-            if ((al === "href" || /:href$/.test(al) || al === "src" || al === "action" || al === "formaction") && badUrl(attrs[a][1])) {
-                continue;
-            }
-            if (al === "attributename" && /^on|href$/.test(attrs[a][1].trim().toLowerCase())) {
-                continue;
-            }
-            if (al === "style" && attrs[a][1].toLowerCase().indexOf("url(") >= 0) {
-                continue;
-            }
-            out += " " + attrs[a][0] + (attrs[a][2] ? "=\"" + esc(attrs[a][1]) + "\"" : "");
-        }
-        out += selfClose ? "/>" : ">";
-        i = after;
-    }
-    return out;
-}
-function salamWsCss(s) {
-    return salamWsHtml(String(s).replace(/[;{}<>\r\n]/g, ""));
-}
-function salamWsCur(i) {
+`
+    s += ws_escape_js()
+    s += `function salamWsCur(i) {
     var s = __salam_cur[i];
     return s === undefined ? 0 : s;
 }
@@ -3336,6 +3350,7 @@ function __salam_cleanup(n) {
 window.salamWsAt = function (i, s) {
     __salam_cur[i] = s;
 };
+//<bind
 window.__salam_bind = function (f) {
     var at = Object.assign({}, __salam_cur);
     return function () {
@@ -3353,6 +3368,7 @@ window.__salam_bind = function (f) {
         }
     };
 };
+//>bind
 function salamWsTouch(i) {
     if (!__salam_dirty) {
         return;
@@ -3501,7 +3517,9 @@ function __salam_patch(o, n, fresh) {
         return;
     }
     var nm0 = o.nodeName, form = nm0 === "INPUT" || nm0 === "OPTION" || nm0 === "SELECT" || nm0 === "TEXTAREA" || nm0 === "BUTTON" || nm0 === "FIELDSET" || nm0 === "OPTGROUP";
-    var opens = nm0 === "DETAILS" || nm0 === "DIALOG", openKept = false;
+    var opens = false, openKept = false;
+//<open
+    opens = nm0 === "DETAILS" || nm0 === "DIALOG";
     if (opens) {
         var dec = n.hasAttribute("open"), was = o.__salam_open === undefined ? dec : o.__salam_open;
         openKept = was === dec;
@@ -3523,6 +3541,7 @@ function __salam_patch(o, n, fresh) {
             });
         }
     }
+//>open
     if (!opens && nm0 !== "INPUT" && nm0 !== "OPTION" && nm0 !== "SELECT" && nm0 !== "TEXTAREA" && o.isEqualNode(n) && !(n.firstElementChild && n.querySelector("input,option,select,textarea,details,dialog,canvas"))) {
         return;
     }
@@ -3545,11 +3564,13 @@ function __salam_patch(o, n, fresh) {
     }
     if (!same || form) {
         var count = 0, cur = "";
+//<select
         if (nm0 === "SELECT") {
             __salam_hold(o);
             count = o.options.length;
             cur = o.value;
         }
+//>select
         for (k = oa.length - 1; k >= 0; k--) {
             nm = oa[k].name;
             if (!n.hasAttribute(nm) && !(openKept && nm === "open")) {
@@ -3604,6 +3625,7 @@ function __salam_patch(o, n, fresh) {
             }
             return;
         }
+//<select
         if (o.nodeName === "SELECT") {
             var sv = n.value;
             __salam_kids(o, o.firstChild, null, Array.prototype.slice.call(n.childNodes), fresh);
@@ -3623,6 +3645,7 @@ function __salam_patch(o, n, fresh) {
             }
             return;
         }
+//>select
     }
     if (o.firstChild || n.firstChild) {
         __salam_kids(o, o.firstChild, null, Array.prototype.slice.call(n.childNodes), fresh);
@@ -3859,7 +3882,9 @@ function __salam_unkeep(n) {
     var kp = __salam_keep_of(n);
     if (kp) {
         var t = __salam_tpl(kp.h.replace(/[\u0001\u0004]/g, ""));
+//<open
         __salam_declared(t.content);
+//>open
         var f = t.content.firstChild;
         n.parentNode ? n.parentNode.replaceChild(t.content, n) : null;
         return f;
@@ -3950,7 +3975,9 @@ function __salam_rows_fast(i, nw, s, e, fresh) {
     }
     if (ch.length > 0) {
         t = __salam_tpl(buf.replace(/[\u0001\u0004]/g, ""));
+//<open
         __salam_declared(t.content);
+//>open
         f = t.content.firstChild;
         for (j = 0; j < ch.length; j++) {
             if (!f || f.nodeType !== 1 || f.nodeName !== els[ch[j]].nodeName) {
@@ -4099,7 +4126,9 @@ function __salam_rows_moved(i, pr, nw, s, e, fresh) {
     var made = new Array(n1);
     if (need.length > 0) {
         t = __salam_tpl(buf.replace(/[\u0001\u0004]/g, ""));
+//<open
         __salam_declared(t.content);
+//>open
         f = t.content.firstChild;
         for (j = 0; j < need.length; j++) {
             oi = src[need[j]];
@@ -4567,7 +4596,9 @@ function __salam_render(i, fresh) {
     }
 //>rows
     var t = __salam_tpl(html);
+//<open
     __salam_declared(t.content);
+//>open
     var made = Array.prototype.slice.call(t.content.childNodes);
 //<served
     if (__salam_hydrating) {
@@ -4744,9 +4775,11 @@ try {
     if g_lo_lazy_count > 0:
         s += lo_lazy_runtime()
     end
-    s += `if (typeof document !== "undefined") {
+    s += `//<open
+if (typeof document !== "undefined") {
     __salam_declared(document);
 }
+//>open
 for (var __salam_i = 0; __salam_i < __salam_views.length; __salam_i++) {
     __salam_mount(__salam_i);
 }

@@ -184651,6 +184651,1886 @@ pub func OnDisconnect(hook: func (Device)):
 _on_disconnect.Clear()
 _on_disconnect.Push(hook)
 end
+@en "docx"
+@fa "ورد"
+package docx
+import archive
+import compress
+import encoding.xml
+import mem
+import str
+const _WNS := "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+const _WNS_STRICT := "http://purl.oclc.org/ooxml/wordprocessingml/main"
+const _CONTENT_TYPES := "[Content_Types].xml"
+@en "block_paragraph"
+@fa "بلوک بند"
+pub const block_paragraph := 0
+@en "block_heading"
+@fa "بلوک سرتیتر"
+pub const block_heading := 1
+@en "block_list_item"
+@fa "بلوک مورد فهرست"
+pub const block_list_item := 2
+@en "block_table"
+@fa "بلوک جدول"
+pub const block_table := 3
+struct _Part:
+pub name: str = ""
+pub data: compress.ByteBuf = compress.ByteBuf {}
+pub dom: xml.Document = xml.Document {}
+pub parsed: bool = false
+pub dirty: bool = false
+end
+@en "Limits"
+@fa "محدودیت‌ها"
+pub struct Limits:
+@en "max_part_size"
+@fa "بیشترین اندازه بخش"
+pub max_part_size: int = 33554432
+@en "max_total_size"
+@fa "بیشترین اندازه کل"
+pub max_total_size: int = 134217728
+@en "max_entries"
+@fa "بیشترین شمار بخش‌ها"
+pub max_entries: int = 4096
+@en "max_elements"
+@fa "بیشترین شمار عنصرها"
+pub max_elements: int = 1000000
+end
+@en "Row"
+@fa "سطر"
+pub struct Row:
+@en "cells"
+@fa "خانه‌ها"
+pub cells: Vector<str> = Vector {}
+end
+@en "Block"
+@fa "بلوک"
+pub struct Block:
+@en "kind"
+@fa "نوع"
+pub kind: int = 0
+@en "text"
+@fa "متن"
+pub text: str = ""
+@en "level"
+@fa "سطح"
+pub level: int = 0
+@en "ordered"
+@fa "شماره‌دار"
+pub ordered: bool = false
+@en "rows"
+@fa "سطرها"
+pub rows: Vector<Row> = Vector {}
+end
+@en "TextStyle"
+@fa "سبک متن"
+pub struct TextStyle:
+@en "bold"
+@fa "پررنگ"
+pub bold: bool = false
+@en "italic"
+@fa "کج"
+pub italic: bool = false
+@en "size"
+@fa "اندازه"
+pub size: int = 0
+@en "font"
+@fa "قلم"
+pub font: str = ""
+end
+@en "Document"
+@fa "سند"
+pub struct Document:
+@en "direction"
+@fa "جهت"
+pub direction: int = 0
+pub _parts: Vector<_Part> = Vector {}
+pub _main: int = -1
+pub _owned: Vector<str> = Vector {}
+pub _prefix: str = "w"
+pub _left: int = 0
+pub _styles: int = -1
+pub _numbering: int = -1
+end
+func _fail(kind: ErrorKind, code: str, message: str): Error:
+ret Error.New(kind, message).WithCode(code).Wrap("docx")
+end
+func _own(d &: Document, text: str): str:
+if text.Len() == 0:
+mem.Free(text as void*)
+ret ""
+end
+d._owned.Push(text)
+ret text
+end
+func _keep(d &: Document, text: str): str:
+ret _own(d, str.Clone(text))
+end
+func _find_part(d &: Document, name: str): int:
+repeat d._parts.Len() in i:
+if str.EqualFold(d._parts.Get(i).name, name): ret i end
+end
+ret -1
+end
+func _add_part(d &: Document, name: str, content: str): int:
+mut data := compress.NewByteBuf()
+compress.BufPushBytes(data, content as void*, content.Len())
+d._parts.Push(_Part { name = str.Clone(name), data = data })
+ret d._parts.Len() - 1
+end
+func _bytes_text(data: compress.ByteBuf, limit &: int): str throw:
+p := data.data as u8*
+n := data.len
+mut from := 0
+if n >= 3 and p[0] as int == 239 and p[1] as int == 187 and p[2] as int == 191: from = 3 end
+mut i := from
+until i < n:
+c := p[i] as int
+if c == 0:
+throw _fail(ErrorKind.Syntax, "docx.encoding", "a part is not UTF-8 text")
+end
+if c == 60:
+if i + 2 < n and p[i + 1] as int == 33 and p[i + 2] as int == 68:
+throw _fail(ErrorKind.Syntax, "docx.doctype", "a part has a DOCTYPE")
+end
+if i + 1 < n and p[i + 1] as int != 47: limit-- end
+if limit < 0:
+throw _fail(ErrorKind.OutOfRange, "docx.too_big", "the XML has too many elements")
+end
+end
+i++
+end
+out := mem.MustAllocateZeroed((n - from + 1) as u64)
+if n > from: mem.Copy(out, ((data.data as i64) + (from as i64)) as void*, (n - from) as u64) end
+ret out as str
+end
+func _parse_part(d &: Document, index: int) throw:
+if d._parts.Get(index).parsed: ret end
+text := try _bytes_text(d._parts.Get(index).data, d._left)
+defer mem.Free(text as void*)
+mut opts := xml.DefaultOptions()
+opts.preserve_whitespace = true
+part := d._parts.Ref(index)
+try:
+part.dom = try xml.ParseWith(text, opts)
+catch e:
+e.Release()
+throw _fail(ErrorKind.Syntax, "docx.xml", "a part is not well formed XML")
+end
+part.parsed = true
+_bind_prefix(d, index)
+end
+func _bind_prefix(d &: Document, index: int):
+part := d._parts.Ref(index)
+root := xml.Root(part.dom)
+uri := xml.NamespaceURI(part.dom, root)
+if uri != _WNS and uri != _WNS_STRICT: ret end
+if xml.HasAttribute(part.dom, root, "xmlns:w"): ret end
+xml.SetAttribute(part.dom, root, "xmlns:w", _keep(d, uri))
+end
+func _serialize(part &: _Part):
+mut opts := xml.DefaultWriteOptions()
+opts.declaration = true
+opts.escape_newlines_in_attributes = true
+text := xml.WriteWith(part.dom, opts)
+compress.BufFree(part.data)
+part.data = compress.NewByteBuf()
+compress.BufPushBytes(part.data, text as void*, text.Len())
+mem.Free(text as void*)
+part.dirty = false
+end
+func _dir_of(name: str): str:
+slash := str.LastIndex(name, "/")
+if slash < 0: ret str.Clone("") end
+ret str.Substr(name, 0, slash + 1)
+end
+func _base_of(name: str): str:
+slash := str.LastIndex(name, "/")
+ret str.Substr(name, slash + 1, name.Len() - slash - 1)
+end
+func _rels_name(source: str): str:
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
+dir := _dir_of(source)
+base := _base_of(source)
+str.BufAppend(sb, dir)
+str.BufAppend(sb, "_rels/")
+str.BufAppend(sb, base)
+str.BufAppend(sb, ".rels")
+mem.Free(dir as void*)
+mem.Free(base as void*)
+ret str.BufStr(sb)
+end
+func _resolve(source: str, target: str): str:
+mut joined := ""
+if str.StartsWith(target, "/"):
+joined = str.Substr(target, 1, target.Len() - 1)
+else:
+dir := _dir_of(source)
+joined = dir + target
+mem.Free(dir as void*)
+end
+pieces := str.Split(joined, "/")
+mut kept := Vector {} as Vector<str>
+defer kept.Free()
+repeat pieces.Len() in i:
+piece := pieces.Get(i)
+if piece == "..":
+if kept.Len() > 0: kept.RemoveAt(kept.Len() - 1) end
+else piece != "." and piece != "":
+kept.Push(piece)
+end
+end
+out := str.Join(kept, "/")
+repeat pieces.Len() in i: mem.Free(pieces.Get(i) as void*) end
+mem.Free(joined as void*)
+ret out
+end
+func _related(d &: Document, source: int, kind: str): Vector<int> throw:
+mut out := Vector {} as Vector<int>
+source_name := source < 0 ? "" : d._parts.Get(source).name
+rels_name := _rels_name(source_name)
+at := _find_part(d, rels_name)
+mem.Free(rels_name as void*)
+if at < 0: ret out end
+try _parse_part(d, at)
+part := d._parts.Ref(at)
+root := xml.Root(part.dom)
+repeat xml.ChildCount(part.dom, root) in i:
+rel := xml.ChildAt(part.dom, root, i)
+if not str.EndsWith(xml.AttributeValue(part.dom, rel, "Type"), kind): continue end
+if xml.AttributeValue(part.dom, rel, "TargetMode") == "External": continue end
+name := _resolve(source_name, xml.AttributeValue(part.dom, rel, "Target"))
+target := _find_part(d, name)
+mem.Free(name as void*)
+if target >= 0: out.Push(target) end
+end
+ret out
+end
+func _load(d &: Document, limits: Limits) throw:
+d._left = limits.max_elements
+mut roots := try _related(d, -1, "/officeDocument")
+defer roots.Free()
+if roots.Len() == 0:
+throw _fail(ErrorKind.Syntax, "docx.no_main", "not a Word document: no main part")
+end
+d._main = roots.Get(0)
+try _parse_part(d, d._main)
+main := d._parts.Ref(d._main)
+root := xml.Root(main.dom)
+uri := xml.NamespaceURI(main.dom, root)
+if xml.LocalName(main.dom, root) != "document" or (uri != _WNS and uri != _WNS_STRICT):
+throw _fail(ErrorKind.Syntax, "docx.not_word", "not a Word document")
+end
+if _body(d) < 0:
+throw _fail(ErrorKind.Syntax, "docx.no_body", "the document has no body")
+end
+kinds := ["/header", "/footer", "/footnotes", "/endnotes", "/styles", "/numbering"]
+repeat len(kinds) in k:
+mut found := try _related(d, d._main, kinds[k])
+defer found.Free()
+repeat found.Len() in i:
+try _parse_part(d, found.Get(i))
+end
+if found.Len() > 0:
+if kinds[k] == "/styles": d._styles = found.Get(0) end
+if kinds[k] == "/numbering": d._numbering = found.Get(0) end
+end
+end
+end
+func _unpack(d &: Document, raw: compress.ByteBuf, limits: Limits) throw:
+if raw.len > limits.max_total_size:
+throw _fail(ErrorKind.OutOfRange, "docx.too_big", "the file is larger than the limit")
+end
+mut entries := archive.ZipList(raw.data, raw.len)
+defer archive.FreeEntries(entries)
+if entries.Len() == 0:
+throw _fail(ErrorKind.Syntax, "docx.not_zip", "not a Word document: not a zip file")
+end
+if entries.Len() > limits.max_entries:
+throw _fail(ErrorKind.OutOfRange, "docx.too_big", "the file has too many parts")
+end
+mut status := 0
+mut probe := archive.ZipExtractVerified(raw.data, raw.len, "\\", 1, status)
+compress.BufFree(probe)
+if status != archive.ZIP_NOT_FOUND:
+throw _fail(ErrorKind.Syntax, "docx.corrupt", "the zip directory is damaged")
+end
+mut total := 0
+repeat entries.Len() in i:
+entry := entries.Get(i)
+if _find_part(d, entry.name) >= 0:
+throw _fail(ErrorKind.Syntax, "docx.duplicate", "a part appears twice")
+end
+left := limits.max_total_size - total
+cap := left < limits.max_part_size ? left : limits.max_part_size
+if entry.size > (cap as i64):
+throw _fail(ErrorKind.OutOfRange, "docx.too_big", "unpacked size is over the limit")
+end
+mut data := compress.NewByteBuf()
+if not entry.is_dir:
+compress.BufFree(data)
+data = archive.ZipExtractVerified(
+raw.data, raw.len, entry.name, cap > 0 ? cap : 1, status
+)
+if status != archive.ZIP_OK:
+compress.BufFree(data)
+if status == archive.ZIP_TOO_BIG:
+throw _fail(ErrorKind.OutOfRange, "docx.too_big", "unpacked size is over the limit")
+end
+throw _fail(ErrorKind.Syntax, "docx.corrupt", "a part of the zip file is damaged")
+end
+end
+total += data.len
+d._parts.Push(_Part { name = str.Clone(entry.name), data = data })
+if total > limits.max_total_size:
+throw _fail(ErrorKind.OutOfRange, "docx.too_big", "unpacked size is over the limit")
+end
+end
+end
+func _order(d &: Document): Vector<int>:
+mut order := Vector {} as Vector<int>
+first := _find_part(d, _CONTENT_TYPES)
+if first >= 0: order.Push(first) end
+repeat d._parts.Len() in i:
+if i != first: order.Push(i) end
+end
+ret order
+end
+@en "Free"
+@fa "آزادکردن"
+pub func Free(d &: Document):
+repeat d._parts.Len() in i:
+part := d._parts.Ref(i)
+if part.parsed: xml.Free(part.dom) end
+compress.BufFree(part.data)
+mem.Free(part.name as void*)
+end
+repeat d._owned.Len() in i:
+mem.Free(d._owned.Get(i) as void*)
+end
+d._parts.Free()
+d._owned.Free()
+d._parts = Vector {} as Vector<_Part>
+d._owned = Vector {} as Vector<str>
+d._main = -1
+d._styles = -1
+d._numbering = -1
+end
+@en "OpenBytes"
+@fa "بازکردن بایتی"
+pub func OpenBytes(data: compress.ByteBuf, limits: Limits): Document throw:
+mut d := Document {}
+try:
+try _unpack(d, data, limits)
+try _load(d, limits)
+catch _e:
+Free(d)
+throw _e
+end
+ret d
+end
+@en "OpenWith"
+@fa "بازکردن با محدودیت"
+pub func OpenWith(path: str, limits: Limits): Document throw:
+mut found := false
+fp := compress.FileOpenRead(path)
+if fp == null:
+throw _fail(ErrorKind.NotFound, "docx.open", "cannot open the file").WithPath(path)
+end
+size := compress.FileSize(fp)
+compress.FileClose(fp)
+if size > (limits.max_total_size as i64):
+throw _fail(ErrorKind.OutOfRange, "docx.too_big", "the file is larger than the limit")
+end
+mut raw := archive.ReadBinaryFile(path, found)
+defer compress.BufFree(raw)
+if not found:
+throw _fail(ErrorKind.Io, "docx.open", "cannot read the file").WithPath(path)
+end
+ret try OpenBytes(raw, limits)
+end
+@en "Open"
+@fa "بازکردن"
+pub func Open(path: str): Document throw:
+ret try OpenWith(path, Limits {})
+end
+@en "SaveBytes"
+@fa "بایت‌های سند"
+pub func SaveBytes(d &: Document): compress.ByteBuf throw:
+if d._main < 0:
+throw _fail(ErrorKind.Other, "docx.closed", "the document is not open")
+end
+mut files := Vector {} as Vector<archive.ZipFileInput>
+defer files.Free()
+mut order := _order(d)
+defer order.Free()
+repeat order.Len() in i:
+part := d._parts.Ref(order.Get(i))
+if part.dirty: _serialize(part) end
+method := part.data.len > 0 ? archive.ZipMethodDeflate : archive.ZipMethodStore
+files.Push(archive.MakeZipFileInput(part.name, part.data.data, part.data.len, method))
+end
+mut out := archive.ZipCreate(files)
+if out.len == 0:
+compress.BufFree(out)
+throw _fail(ErrorKind.Other, "docx.zip", "cannot build the zip file")
+end
+ret out
+end
+@en "Save"
+@fa "ذخیره"
+pub func Save(d &: Document, path: str) throw:
+mut out := try SaveBytes(d)
+defer compress.BufFree(out)
+if not archive.WriteBinaryFileBuf(path, out):
+throw _fail(ErrorKind.Io, "docx.write", "cannot write the file").WithPath(path)
+end
+end
+package docx
+import encoding.xml
+import str
+const _MC := "http://schemas.openxmlformats.org/markup-compatibility/2006"
+func _is_w(x &: xml.Document, id: int, local: str, prefix: str): bool:
+if xml.Kind(x, id) != xml.KindElement: ret false end
+if xml.LocalName(x, id) != local: ret false end
+uri := xml.NamespaceURI(x, id)
+if uri == "": ret xml.Prefix(x, id) == prefix end
+ret uri == _WNS or uri == _WNS_STRICT
+end
+func _element_ids(x &: xml.Document, id: int): Vector<int>:
+mut out := Vector {} as Vector<int>
+repeat xml.ChildCount(x, id) in i:
+child := xml.ChildAt(x, id, i)
+if xml.IsElement(x, child): out.Push(child) end
+end
+ret out
+end
+func _child(x &: xml.Document, id: int, local: str, prefix: str): int:
+repeat xml.ChildCount(x, id) in i:
+child := xml.ChildAt(x, id, i)
+if _is_w(x, child, local, prefix): ret child end
+end
+ret -1
+end
+func _attr(x &: xml.Document, id: int, local: str): str:
+if id < 0: ret "" end
+repeat xml.AttributeCount(x, id) in i:
+a := xml.AttributeAt(x, id, i)
+if a.local == local and a.prefix != "xmlns": ret a.value end
+end
+ret ""
+end
+func _wrapper(x &: xml.Document, id: int, prefix: str): bool:
+ret _is_w(x, id, "sdt", prefix) or _is_w(x, id, "sdtContent", prefix) or _is_w(x, id, "customXml", prefix) or _is_w(x, id, "ins", prefix) or _is_w(x, id, "moveTo", prefix) or _is_w(x, id, "smartTag", prefix)
+end
+func _alternate(x &: xml.Document, id: int): int:
+if xml.LocalName(x, id) != "AlternateContent" or xml.NamespaceURI(x, id) != _MC: ret -1 end
+mut ids := _element_ids(x, id)
+defer ids.Free()
+if ids.Len() == 0: ret -1 end
+ret ids.Get(0)
+end
+func _flatten(x &: xml.Document, id: int, prefix: str, out &: Vector<int>):
+mut ids := _element_ids(x, id)
+defer ids.Free()
+repeat ids.Len() in i:
+child := ids.Get(i)
+branch := _alternate(x, child)
+if branch >= 0:
+_flatten(x, branch, prefix, out)
+else _wrapper(x, child, prefix):
+_flatten(x, child, prefix, out)
+else:
+out.Push(child)
+end
+end
+end
+func _kids(x &: xml.Document, id: int, prefix: str): Vector<int>:
+mut out := Vector {} as Vector<int>
+_flatten(x, id, prefix, out)
+ret out
+end
+func _body_of(x &: xml.Document, prefix: str): int:
+ret _child(x, xml.Root(x), "body", prefix)
+end
+func _w(d &: Document, local: str): str:
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
+str.BufAppend(sb, "w:")
+str.BufAppend(sb, local)
+ret _own(d, str.BufStr(sb))
+end
+func _body(d &: Document): int:
+main := d._parts.Ref(d._main)
+ret _body_of(main.dom, d._prefix)
+end
+func _new(d &: Document, part: int, local: str): int:
+p := d._parts.Ref(part)
+ret xml.CreateElement(p.dom, _w(d, local))
+end
+func _set(d &: Document, part: int, id: int, name: str, value: str):
+p := d._parts.Ref(part)
+xml.SetAttribute(p.dom, id, _keep(d, name), _keep(d, value))
+end
+func _set_w(d &: Document, part: int, id: int, local: str, value: str):
+p := d._parts.Ref(part)
+xml.SetAttribute(p.dom, id, _w(d, local), _keep(d, value))
+end
+func _append(d &: Document, part: int, parent: int, local: str): int:
+child := _new(d, part, local)
+p := d._parts.Ref(part)
+xml.Append(p.dom, parent, child)
+ret child
+end
+func _append_val(d &: Document, part: int, parent: int, local: str, value: str): int:
+child := _append(d, part, parent, local)
+_set_w(d, part, child, "val", value)
+ret child
+end
+func _append_text(d &: Document, part: int, parent: int, value: str):
+p := d._parts.Ref(part)
+node := xml.CreateText(p.dom, _keep(d, value))
+xml.Append(p.dom, parent, node)
+end
+func _set_text(d &: Document, part: int, id: int, value: str):
+p := d._parts.Ref(part)
+xml.SetText(p.dom, id, _keep(d, value))
+xml.SetAttribute(p.dom, id, "xml:space", "preserve")
+end
+func _local_in(local: str, names: str[]): bool:
+repeat len(names) in i:
+if local == names[i]: ret true end
+end
+ret false
+end
+func _insert_ordered(d &: Document, part: int, parent: int, child: int, after: str[]):
+p := d._parts.Ref(part)
+mut ids := _element_ids(p.dom, parent)
+defer ids.Free()
+repeat ids.Len() in i:
+if _local_in(xml.LocalName(p.dom, ids.Get(i)), after):
+xml.InsertBefore(p.dom, parent, child, ids.Get(i))
+ret
+end
+end
+xml.Append(p.dom, parent, child)
+end
+func _clone(d &: Document, part: int, source: int): int:
+p := d._parts.Ref(part)
+if xml.Kind(p.dom, source) == xml.KindText:
+ret xml.CreateText(p.dom, _keep(d, xml.Value(p.dom, source)))
+end
+copy := xml.CreateElement(p.dom, _keep(d, xml.Name(p.dom, source)))
+repeat xml.AttributeCount(p.dom, source) in i:
+a := xml.AttributeAt(p.dom, source, i)
+xml.SetAttribute(p.dom, copy, _keep(d, a.name), _keep(d, a.value))
+end
+repeat xml.ChildCount(p.dom, source) in i:
+child := _clone(d, part, xml.ChildAt(p.dom, source, i))
+xml.Append(p.dom, copy, child)
+end
+ret copy
+end
+package docx
+import archive
+import compress
+import conv
+import encoding.xml
+import mem
+import str
+const _EMU_PER_PIXEL := 9525
+const _MAX_WIDTH := 5731510
+const _NS_WP := "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+const _NS_R := "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+const _NS_A := "http://schemas.openxmlformats.org/drawingml/2006/main"
+const _NS_PIC := "http://schemas.openxmlformats.org/drawingml/2006/picture"
+struct _Picture:
+pub extension: str = ""
+pub mime: str = ""
+pub width: int = 0
+pub height: int = 0
+end
+func _byte(p: u8*, i: int): int: ret p[i] as int end
+func _big(p: u8*, i: int): int: ret _byte(p, i) * 256 + _byte(p, i + 1) end
+func _probe(data: compress.ByteBuf): _Picture:
+mut out := _Picture {}
+p := data.data as u8*
+n := data.len
+if n >= 24 and _byte(p, 0) == 137 and _byte(p, 1) == 80 and _byte(p, 2) == 78 and _byte(p, 3) == 71:
+if _big(p, 16) == 0 and _big(p, 20) == 0:
+out = _Picture { extension = "png", mime = "image/png", width = _big(p, 18), height = _big(p, 22) }
+end
+else n >= 10 and _byte(p, 0) == 71 and _byte(p, 1) == 73 and _byte(p, 2) == 70:
+out = _Picture {
+extension = "gif",
+mime = "image/gif",
+width = _byte(p, 6) + _byte(p, 7) * 256,
+height = _byte(p, 8) + _byte(p, 9) * 256
+}
+else n >= 4 and _byte(p, 0) == 255 and _byte(p, 1) == 216:
+mut i := 2
+until i + 9 < n:
+if _byte(p, i) != 255: break end
+marker := _byte(p, i + 1)
+if marker == 255:
+i++
+continue
+end
+if marker >= 192 and marker <= 207 and marker != 196 and marker != 200 and marker != 204:
+out = _Picture { extension = "jpeg", mime = "image/jpeg", width = _big(p, i + 7), height = _big(p, i + 5) }
+break
+end
+if marker == 1 or (marker >= 208 and marker <= 215):
+i += 2
+else:
+i += 2 + _big(p, i + 2)
+end
+end
+end
+ret out
+end
+func _highest_drawing(x &: xml.Document, id: int): int:
+mut best := 0
+if xml.LocalName(x, id) == "docPr": best = conv.ParseIntOr(_attr(x, id, "id"), 0) as int end
+mut ids := _element_ids(x, id)
+defer ids.Free()
+repeat ids.Len() in i:
+below := _highest_drawing(x, ids.Get(i))
+if below > best: best = below end
+end
+ret best
+end
+func _drawing_number(d &: Document): int:
+mut best := 0
+repeat d._parts.Len() in i:
+part := d._parts.Ref(i)
+if not part.parsed: continue end
+here := _highest_drawing(part.dom, xml.Root(part.dom))
+if here > best: best = here end
+end
+ret best + 1
+end
+func _media_name(d &: Document, extension: str): str:
+folder := _dir_of(d._parts.Get(d._main).name)
+defer mem.Free(folder as void*)
+mut number := 1
+mut out := ""
+until out == "":
+digits := conv.FormatInt(number as i64)
+candidate := folder + "media/image" + digits + "." + extension
+mem.Free(digits as void*)
+if _find_part(d, candidate) < 0:
+out = _keep(d, candidate)
+end
+mem.Free(candidate as void*)
+number++
+end
+ret out
+end
+func _declare(d &: Document, prefix: str, uri: str):
+p := d._parts.Ref(d._main)
+root := xml.Root(p.dom)
+name := "xmlns:" + prefix
+defer mem.Free(name as void*)
+if not xml.HasAttribute(p.dom, root, name): _set(d, d._main, root, name, uri) end
+end
+func _number(d &: Document, value: int): str:
+ret _own(d, conv.FormatInt(value as i64))
+end
+func _element(d &: Document, parent: int, name: str): int:
+ret _plain_element(d, d._main, parent, name)
+end
+func _extent(d &: Document, node: int, width: int, height: int):
+_set(d, d._main, node, "cx", _number(d, width))
+_set(d, d._main, node, "cy", _number(d, height))
+end
+func _draw(d &: Document, rel: str, number: int, width: int, height: int):
+paragraph := _new_paragraph(d)
+run := _append(d, d._main, paragraph, "r")
+drawing := _append(d, d._main, run, "drawing")
+inline_box := _element(d, drawing, "wp:inline")
+extent := _element(d, inline_box, "wp:extent")
+_extent(d, extent, width, height)
+drawing_props := _element(d, inline_box, "wp:docPr")
+id := _number(d, number)
+_set(d, d._main, drawing_props, "id", id)
+label := "Picture " + id
+_set(d, d._main, drawing_props, "name", label)
+mem.Free(label as void*)
+graphic := _element(d, inline_box, "a:graphic")
+_set(d, d._main, graphic, "xmlns:a", _NS_A)
+graphic_data := _element(d, graphic, "a:graphicData")
+_set(d, d._main, graphic_data, "uri", _NS_PIC)
+picture := _element(d, graphic_data, "pic:pic")
+_set(d, d._main, picture, "xmlns:pic", _NS_PIC)
+about := _element(d, picture, "pic:nvPicPr")
+about_id := _element(d, about, "pic:cNvPr")
+_set(d, d._main, about_id, "id", id)
+_set(d, d._main, about_id, "name", "Picture")
+_element(d, about, "pic:cNvPicPr")
+fill := _element(d, picture, "pic:blipFill")
+blip := _element(d, fill, "a:blip")
+_set(d, d._main, blip, "r:embed", rel)
+stretch := _element(d, fill, "a:stretch")
+_element(d, stretch, "a:fillRect")
+shape := _element(d, picture, "pic:spPr")
+transform := _element(d, shape, "a:xfrm")
+offset := _element(d, transform, "a:off")
+_set(d, d._main, offset, "x", "0")
+_set(d, d._main, offset, "y", "0")
+size := _element(d, transform, "a:ext")
+_extent(d, size, width, height)
+geometry := _element(d, shape, "a:prstGeom")
+_set(d, d._main, geometry, "prst", "rect")
+_element(d, geometry, "a:avLst")
+end
+@en "AddImageBytes"
+@fa "افزودن تصویر بایتی"
+pub func AddImageBytes(d &: Document, data: compress.ByteBuf, width: int, height: int) throw:
+if d._main < 0:
+throw _fail(ErrorKind.Other, "docx.closed", "the document is not open")
+end
+info := _probe(data)
+if info.width <= 0 or info.height <= 0:
+throw _fail(ErrorKind.Syntax, "docx.image", "not a PNG, JPEG or GIF image")
+end
+mut w := width > 0 ? width : 0
+mut h := height > 0 ? height : 0
+if w == 0 and h == 0:
+w = info.width
+h = info.height
+else w == 0:
+w = ((h as i64) * (info.width as i64) / (info.height as i64)) as int
+else h == 0:
+h = ((w as i64) * (info.height as i64) / (info.width as i64)) as int
+end
+mut across := (w as i64) * (_EMU_PER_PIXEL as i64)
+mut down := (h as i64) * (_EMU_PER_PIXEL as i64)
+if across > (_MAX_WIDTH as i64):
+down = down * (_MAX_WIDTH as i64) / across
+across = _MAX_WIDTH as i64
+end
+if down > (2000000000 as i64): down = 2000000000 as i64 end
+if across < (1 as i64): across = 1 as i64 end
+if down < (1 as i64): down = 1 as i64 end
+name := _media_name(d, info.extension)
+mut copy := compress.NewByteBuf()
+compress.BufPushBytes(copy, data.data, data.len)
+d._parts.Push(_Part { name = str.Clone(name), data = copy })
+try _content_type(d, "Default", info.extension, info.mime)
+rooted := "/" + name
+defer mem.Free(rooted as void*)
+rel := try _relate(d, _REL_TYPES + "image", rooted)
+_declare(d, "wp", _NS_WP)
+_declare(d, "r", _NS_R)
+number := _drawing_number(d)
+_draw(d, rel, number, across as int, down as int)
+end
+@en "AddImage"
+@fa "افزودن تصویر"
+pub func AddImage(d &: Document, path: str, width: int, height: int) throw:
+mut found := false
+mut data := archive.ReadBinaryFile(path, found)
+defer compress.BufFree(data)
+if not found:
+throw _fail(ErrorKind.NotFound, "docx.open", "cannot open the image").WithPath(path)
+end
+try AddImageBytes(d, data, width, height)
+end
+package docx
+import conv
+import encoding.xml
+import mem
+import str
+struct _Style:
+pub heading: int = 0
+pub num: int = -1
+pub list_level: int = 0
+end
+func _on(x &: xml.Document, id: int): bool:
+if id < 0: ret false end
+val := _attr(x, id, "val")
+ret val != "0" and val != "false" and val != "none" and val != "off"
+end
+func _para_text(x &: xml.Document, id: int, prefix: str, sb &: str.StringBuilder, nested &: Vector<int>):
+mut ids := _element_ids(x, id)
+defer ids.Free()
+repeat ids.Len() in i:
+child := ids.Get(i)
+branch := _alternate(x, child)
+if branch >= 0:
+_para_text(x, branch, prefix, sb, nested)
+continue
+end
+if _is_w(x, child, "p", prefix):
+nested.Push(child)
+else _is_w(x, child, "t", prefix):
+text := xml.Text(x, child)
+str.BufAppend(sb, text)
+mem.Free(text as void*)
+else _is_w(x, child, "tab", prefix):
+str.BufAppend(sb, "\t")
+else _is_w(x, child, "br", prefix) or _is_w(x, child, "cr", prefix):
+if _attr(x, child, "type") != "page": str.BufAppend(sb, "\n") end
+else _is_w(x, child, "noBreakHyphen", prefix):
+str.BufAppend(sb, "-")
+else _is_w(x, child, "pPr", prefix) or _is_w(x, child, "rPr", prefix):
+continue
+else _is_w(x, child, "del", prefix) or _is_w(x, child, "moveFrom", prefix):
+continue
+else:
+_para_text(x, child, prefix, sb, nested)
+end
+end
+end
+func _plain(x &: xml.Document, id: int, prefix: str): str:
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
+mut nested := Vector {} as Vector<int>
+defer nested.Free()
+_para_text(x, id, prefix, sb, nested)
+ret str.BufStr(sb)
+end
+func _style_by_id(x &: xml.Document, prefix: str, id: str): int:
+root := xml.Root(x)
+repeat xml.ChildCount(x, root) in i:
+style := xml.ChildAt(x, root, i)
+if _is_w(x, style, "style", prefix) and _attr(x, style, "styleId") == id: ret style end
+end
+ret -1
+end
+func _heading_of_name(name: str): int:
+lower := str.Lower(name)
+defer mem.Free(lower as void*)
+if lower.Len() != 9 or not str.StartsWith(lower, "heading "): ret 0 end
+p := lower as void* as u8*
+digit := p[8] as int - 48
+ret digit >= 1 and digit <= 9 ? digit : 0
+end
+func _outline(x &: xml.Document, ppr: int, prefix: str): int:
+if ppr < 0: ret -1 end
+node := _child(x, ppr, "outlineLvl", prefix)
+if node < 0: ret -1 end
+ret conv.ParseIntOr(_attr(x, node, "val"), -1) as int
+end
+func _numbering_of(x &: xml.Document, ppr: int, prefix: str, style &: _Style):
+if ppr < 0: ret end
+num := _child(x, ppr, "numPr", prefix)
+if num < 0: ret end
+level := _child(x, num, "ilvl", prefix)
+id := _child(x, num, "numId", prefix)
+if level >= 0: style.list_level = conv.ParseIntOr(_attr(x, level, "val"), 0) as int end
+if id >= 0: style.num = conv.ParseIntOr(_attr(x, id, "val"), -1) as int end
+end
+func _paragraph_style(d &: Document, paragraph: int): _Style:
+mut out := _Style {}
+main := d._parts.Ref(d._main)
+ppr := _child(main.dom, paragraph, "pPr", d._prefix)
+if ppr < 0: ret out end
+mut outline := _outline(main.dom, ppr, d._prefix)
+_numbering_of(main.dom, ppr, d._prefix, out)
+ref := _child(main.dom, ppr, "pStyle", d._prefix)
+if ref >= 0 and d._styles >= 0:
+styles := d._parts.Ref(d._styles)
+mut id := _attr(main.dom, ref, "val")
+mut depth := 0
+until id != "" and depth < 16:
+style := _style_by_id(styles.dom, d._prefix, id)
+if style < 0: break end
+style_ppr := _child(styles.dom, style, "pPr", d._prefix)
+if outline < 0: outline = _outline(styles.dom, style_ppr, d._prefix) end
+if outline < 0:
+name := _child(styles.dom, style, "name", d._prefix)
+level := _heading_of_name(_attr(styles.dom, name, "val"))
+if level > 0: outline = level - 1 end
+end
+if out.num < 0: _numbering_of(styles.dom, style_ppr, d._prefix, out) end
+base := _child(styles.dom, style, "basedOn", d._prefix)
+id = _attr(styles.dom, base, "val")
+depth++
+end
+end
+if outline >= 0 and outline <= 8: out.heading = outline + 1 end
+ret out
+end
+func _ordered(d &: Document, num: int, level: int): bool:
+if d._numbering < 0: ret false end
+part := d._parts.Ref(d._numbering)
+root := xml.Root(part.dom)
+mut abstract_id := ""
+repeat xml.ChildCount(part.dom, root) in i:
+node := xml.ChildAt(part.dom, root, i)
+if not _is_w(part.dom, node, "num", d._prefix): continue end
+if conv.ParseIntOr(_attr(part.dom, node, "numId"), -1) as int != num: continue end
+ref := _child(part.dom, node, "abstractNumId", d._prefix)
+abstract_id = _attr(part.dom, ref, "val")
+end
+repeat xml.ChildCount(part.dom, root) in i:
+node := xml.ChildAt(part.dom, root, i)
+if not _is_w(part.dom, node, "abstractNum", d._prefix): continue end
+if _attr(part.dom, node, "abstractNumId") != abstract_id: continue end
+repeat xml.ChildCount(part.dom, node) in k:
+lvl := xml.ChildAt(part.dom, node, k)
+if not _is_w(part.dom, lvl, "lvl", d._prefix): continue end
+if conv.ParseIntOr(_attr(part.dom, lvl, "ilvl"), -1) as int != level: continue end
+fmt := _attr(part.dom, _child(part.dom, lvl, "numFmt", d._prefix), "val")
+ret fmt != "" and fmt != "bullet" and fmt != "none"
+end
+end
+ret false
+end
+func _cell_text(d &: Document, id: int, sb &: str.StringBuilder, first &: bool):
+main := d._parts.Ref(d._main)
+mut ids := _kids(main.dom, id, d._prefix)
+defer ids.Free()
+repeat ids.Len() in i:
+child := ids.Get(i)
+if _is_w(main.dom, child, "p", d._prefix):
+if not first: str.BufAppend(sb, "\n") end
+first = false
+text := _plain(main.dom, child, d._prefix)
+str.BufAppend(sb, text)
+mem.Free(text as void*)
+else _is_w(main.dom, child, "tbl", d._prefix) or _is_w(main.dom, child, "tr", d._prefix) or _is_w(main.dom, child, "tc", d._prefix):
+_cell_text(d, child, sb, first)
+end
+end
+end
+func _table(d &: Document, id: int): Block:
+mut block := Block { kind = block_table }
+main := d._parts.Ref(d._main)
+mut rows := _kids(main.dom, id, d._prefix)
+defer rows.Free()
+repeat rows.Len() in i:
+if not _is_w(main.dom, rows.Get(i), "tr", d._prefix): continue end
+mut cells := _kids(main.dom, rows.Get(i), d._prefix)
+defer cells.Free()
+mut row := Row {}
+repeat cells.Len() in k:
+if not _is_w(main.dom, cells.Get(k), "tc", d._prefix): continue end
+mut sb := str.NewBuilder()
+mut first := true
+_cell_text(d, cells.Get(k), sb, first)
+row.cells.Push(str.BufStr(sb))
+str.BufFree(sb)
+end
+block.rows.Push(row)
+end
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
+repeat block.rows.Len() in i:
+if i > 0: str.BufAppend(sb, "\n") end
+row := block.rows.Get(i)
+repeat row.cells.Len() in k:
+if k > 0: str.BufAppend(sb, "\t") end
+str.BufAppend(sb, row.cells.Get(k))
+end
+end
+block.text = str.BufStr(sb)
+ret block
+end
+func _paragraph_blocks(d &: Document, id: int, out &: Vector<Block>):
+main := d._parts.Ref(d._main)
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
+mut nested := Vector {} as Vector<int>
+defer nested.Free()
+_para_text(main.dom, id, d._prefix, sb, nested)
+mut block := Block { kind = block_paragraph, text = str.BufStr(sb) }
+style := _paragraph_style(d, id)
+if style.heading > 0:
+block.kind = block_heading
+block.level = style.heading
+else style.num > 0:
+block.kind = block_list_item
+block.level = style.list_level
+block.ordered = _ordered(d, style.num, style.list_level)
+end
+out.Push(block)
+repeat nested.Len() in i: _paragraph_blocks(d, nested.Get(i), out) end
+end
+@en "Blocks"
+@fa "بلوک‌های سند"
+pub func Blocks(d &: Document): Vector<Block>:
+mut out := Vector {} as Vector<Block>
+if d._main < 0: ret out end
+main := d._parts.Ref(d._main)
+mut ids := _kids(main.dom, _body(d), d._prefix)
+defer ids.Free()
+repeat ids.Len() in i:
+child := ids.Get(i)
+if _is_w(main.dom, child, "p", d._prefix):
+_paragraph_blocks(d, child, out)
+else _is_w(main.dom, child, "tbl", d._prefix):
+out.Push(_table(d, child))
+end
+end
+ret out
+end
+@en "FreeBlocks"
+@fa "آزادکردن بلوک‌ها"
+pub func FreeBlocks(blocks &: Vector<Block>):
+repeat blocks.Len() in i:
+block := blocks.Get(i)
+mem.Free(block.text as void*)
+repeat block.rows.Len() in r:
+mut cells := block.rows.Get(r).cells
+repeat cells.Len() in k: mem.Free(cells.Get(k) as void*) end
+cells.Free()
+end
+mut rows := block.rows
+rows.Free()
+end
+blocks.Free()
+blocks = Vector {} as Vector<Block>
+end
+@en "Text"
+@fa "متن سند"
+pub func Text(d &: Document): str:
+mut blocks := Blocks(d)
+defer FreeBlocks(blocks)
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
+repeat blocks.Len() in i:
+if i > 0: str.BufAppend(sb, "\n") end
+str.BufAppend(sb, blocks.Get(i).text)
+end
+ret str.BufStr(sb)
+end
+package docx
+import encoding.xml
+import mem
+import str
+import unicode
+struct _Span:
+pub start: int = 0
+pub size: int = 0
+pub rtl: bool = false
+end
+struct _Atom:
+pub node: int = 0
+pub start: int = 0
+pub size: int = 0
+pub code: int = 0
+end
+func _strong(cp: int): int:
+kind := unicode.BidiClass(cp)
+if kind == unicode.BcR or kind == unicode.BcAL: ret 1 end
+if kind == unicode.BcL: ret 0 end
+ret -1
+end
+func _first_strong(value: str): int:
+mut i := 0
+mut cp := 0
+n := value.Len()
+until i < n:
+i = str.CodePointAt(value, i, cp)
+side := _strong(cp)
+if side >= 0: ret side end
+end
+ret -1
+end
+func _spans(value: str, base: bool): Vector<_Span>:
+mut out := Vector {} as Vector<_Span>
+mut i := 0
+mut cp := 0
+mut done := 0
+mut side := -1
+mut edge := 0
+base_side := base ? 1 : 0
+n := value.Len()
+until i < n:
+from := i
+i = str.CodePointAt(value, i, cp)
+now := _strong(cp)
+if now < 0: continue end
+if side < 0:
+if now != base_side and from > 0:
+out.Push(_Span { start = 0, size = from, rtl = base })
+done = from
+end
+else now != side:
+next := side == base_side ? from : edge
+out.Push(_Span { start = done, size = next - done, rtl = side == 1 })
+done = next
+end
+side = now
+edge = i
+end
+if side >= 0 and side != base_side and edge < n:
+out.Push(_Span { start = done, size = edge - done, rtl = side == 1 })
+done = edge
+side = base_side
+end
+if done < n:
+last := side < 0 ? base : side == 1
+out.Push(_Span { start = done, size = n - done, rtl = last })
+end
+ret out
+end
+func _clean(value: str): str:
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
+mut i := 0
+mut cp := 0
+n := value.Len()
+until i < n:
+from := i
+i = str.CodePointAt(value, i, cp)
+if cp == 13:
+p := value as void* as u8*
+if i >= n or p[i] as int != 10: str.BufAppendChar(sb, 10) end
+else cp == 9 or cp == 10:
+str.BufAppendChar(sb, cp)
+else cp < 32 or cp == 65534 or cp == 65535 or (cp >= 55296 and cp <= 57343):
+continue
+else cp == 65533 or (i - from == 1 and cp > 127):
+str.BufAppendCp(sb, 65533)
+else:
+str.BufAppendCp(sb, cp)
+end
+end
+ret str.BufStr(sb)
+end
+func _run_rtl(d &: Document, part: int, run: int): bool:
+p := d._parts.Ref(part)
+rpr := _child(p.dom, run, "rPr", d._prefix)
+if rpr < 0: ret false end
+rtl := _child(p.dom, rpr, "rtl", d._prefix)
+ret _on(p.dom, rtl)
+end
+func _properties(d &: Document, part: int, owner: int, local: str): int:
+p := d._parts.Ref(part)
+found := _child(p.dom, owner, local, d._prefix)
+if found >= 0: ret found end
+made := _new(d, part, local)
+mut ids := _element_ids(p.dom, owner)
+defer ids.Free()
+if ids.Len() > 0:
+xml.InsertBefore(p.dom, owner, made, ids.Get(0))
+else:
+xml.Append(p.dom, owner, made)
+end
+ret made
+end
+func _remove_children(d &: Document, part: int, parent: int, local: str):
+p := d._parts.Ref(part)
+mut at := _child(p.dom, parent, local, d._prefix)
+until at >= 0:
+xml.RemoveChild(p.dom, parent, at)
+at = _child(p.dom, parent, local, d._prefix)
+end
+end
+func _set_direction(d &: Document, part: int, run: int, rtl: bool):
+p := d._parts.Ref(part)
+if not rtl and _child(p.dom, run, "rPr", d._prefix) < 0: ret end
+rpr := _properties(d, part, run, "rPr")
+_remove_children(d, part, rpr, "rtl")
+if not rtl: ret end
+made := _new(d, part, "rtl")
+_insert_ordered(d, part, rpr, made, ["cs", "em", "lang", "eastAsianLayout", "specVanish", "oMath", "rPrChange"])
+names := ["b", "i", "sz"]
+twins := ["bCs", "iCs", "szCs"]
+repeat len(names) in i:
+source := _child(p.dom, rpr, names[i], d._prefix)
+if source < 0 or _child(p.dom, rpr, twins[i], d._prefix) >= 0: continue end
+twin := _new(d, part, twins[i])
+val := _attr(p.dom, source, "val")
+if val != "": _set_w(d, part, twin, "val", val) end
+mut ids := _element_ids(p.dom, rpr)
+mut next := -1
+repeat ids.Len() in k:
+if ids.Get(k) == source and k + 1 < ids.Len(): next = ids.Get(k + 1) end
+end
+ids.Free()
+if next >= 0:
+xml.InsertBefore(p.dom, rpr, twin, next)
+else:
+xml.Append(p.dom, rpr, twin)
+end
+end
+end
+func _fill_run(d &: Document, part: int, run: int, value: str):
+n := value.Len()
+p := value as void* as u8*
+mut from := 0
+repeat n + 1 in i:
+c := i < n ? p[i] as int : 0
+if c != 0 and c != 9 and c != 10: continue end
+if i > from:
+piece := str.Substr(value, from, i - from)
+node := _append(d, part, run, "t")
+_set_text(d, part, node, piece)
+mem.Free(piece as void*)
+end
+if c == 9: _append(d, part, run, "tab") end
+if c == 10: _append(d, part, run, "br") end
+from = i + 1
+end
+end
+func _empty_run(d &: Document, part: int, run: int): bool:
+p := d._parts.Ref(part)
+mut ids := _element_ids(p.dom, run)
+defer ids.Free()
+repeat ids.Len() in i:
+if not _is_w(p.dom, ids.Get(i), "rPr", d._prefix): ret false end
+end
+ret true
+end
+func _insert_after(d &: Document, part: int, node: int, made: int):
+p := d._parts.Ref(part)
+parent := xml.Parent(p.dom, node)
+next := xml.NextSibling(p.dom, node)
+if next >= 0:
+xml.InsertBefore(p.dom, parent, made, next)
+else:
+xml.Append(p.dom, parent, made)
+end
+end
+func _new_run(d &: Document, part: int, model: int): int:
+p := d._parts.Ref(part)
+run := _new(d, part, "r")
+rpr := _child(p.dom, model, "rPr", d._prefix)
+if rpr >= 0:
+copy := _clone(d, part, rpr)
+xml.Append(p.dom, run, copy)
+end
+ret run
+end
+func _collect_atoms(d &: Document, part: int, id: int, atoms &: Vector<_Atom>, sb &: str.StringBuilder):
+p := d._parts.Ref(part)
+mut ids := _element_ids(p.dom, id)
+defer ids.Free()
+repeat ids.Len() in i:
+child := ids.Get(i)
+branch := _alternate(p.dom, child)
+if branch >= 0:
+_collect_atoms(d, part, branch, atoms, sb)
+continue
+end
+if _is_w(p.dom, child, "p", d._prefix) or _is_w(p.dom, child, "pPr", d._prefix): continue end
+if _is_w(p.dom, child, "rPr", d._prefix) or _is_w(p.dom, child, "del", d._prefix): continue end
+if _is_w(p.dom, child, "moveFrom", d._prefix): continue end
+start := str.BufLen(sb) as int
+if _is_w(p.dom, child, "t", d._prefix):
+text := xml.Text(p.dom, child)
+str.BufAppend(sb, text)
+atoms.Push(_Atom { node = child, start = start, size = text.Len() })
+mem.Free(text as void*)
+else _is_w(p.dom, child, "tab", d._prefix):
+str.BufAppendChar(sb, 9)
+atoms.Push(_Atom { node = child, start = start, size = 1, code = 9 })
+else _is_w(p.dom, child, "br", d._prefix) and _attr(p.dom, child, "type") == "":
+str.BufAppendChar(sb, 10)
+atoms.Push(_Atom { node = child, start = start, size = 1, code = 10 })
+else:
+_collect_atoms(d, part, child, atoms, sb)
+end
+end
+end
+func _detach(d &: Document, part: int, node: int):
+p := d._parts.Ref(part)
+xml.RemoveChild(p.dom, xml.Parent(p.dom, node), node)
+end
+func _atom_slice(d &: Document, part: int, atom: _Atom, from: int, until_: int): str:
+if atom.code != 0 or (until_ >= 0 and until_ <= from): ret str.Clone("") end
+p := d._parts.Ref(part)
+text := xml.Text(p.dom, atom.node)
+defer mem.Free(text as void*)
+end_ := until_ < 0 ? text.Len() : until_
+ret str.Substr(text, from, end_ - from)
+end
+func _join3(a: str, b: str, c: str): str:
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
+str.BufAppend(sb, a)
+str.BufAppend(sb, b)
+str.BufAppend(sb, c)
+ret str.BufStr(sb)
+end
+func _value_spans(value: str, run_rtl: bool): Vector<_Span>:
+mut spans := _spans(value, run_rtl)
+mut rtl := false
+mut ltr := false
+mut i := 0
+mut cp := 0
+n := value.Len()
+until i < n:
+i = str.CodePointAt(value, i, cp)
+side := _strong(cp)
+if side == 1: rtl = true end
+if side == 0: ltr = true end
+end
+if rtl and ltr: ret spans end
+spans.Free()
+mut whole := Vector {} as Vector<_Span>
+whole.Push(_Span { start = 0, size = n, rtl = rtl or (not ltr and run_rtl) })
+ret whole
+end
+func _drop_empty_run(d &: Document, part: int, run: int):
+p := d._parts.Ref(part)
+if _is_w(p.dom, run, "r", d._prefix) and _empty_run(d, part, run): _detach(d, part, run) end
+end
+func _detach_text(d &: Document, part: int, node: int):
+p := d._parts.Ref(part)
+run := xml.Parent(p.dom, node)
+_detach(d, part, node)
+_drop_empty_run(d, part, run)
+end
+func _simple(value: str, run_rtl: bool): bool:
+p := value as void* as u8*
+repeat value.Len() in i:
+if p[i] as int == 9 or p[i] as int == 10: ret false end
+end
+if _first_strong(value) < 0: ret true end
+mut spans := _value_spans(value, run_rtl)
+defer spans.Free()
+ret spans.Len() == 1 and spans.Get(0).rtl == run_rtl
+end
+func _replace_span(
+d &: Document, part: int, atoms: Vector<_Atom>, a: int, b: int, value: str
+):
+mut first := 0
+until atoms.Get(first).start + atoms.Get(first).size <= a: first++ end
+mut last := first
+until atoms.Get(last).start + atoms.Get(last).size < b: last++ end
+head_atom := atoms.Get(first)
+tail_atom := atoms.Get(last)
+head := _atom_slice(d, part, head_atom, 0, a - head_atom.start)
+tail := _atom_slice(d, part, tail_atom, b - tail_atom.start, -1)
+defer mem.Free(head as void*)
+defer mem.Free(tail as void*)
+mut i := first + 1
+until i < last:
+_detach_text(d, part, atoms.Get(i).node)
+i++
+end
+if last != first:
+if tail_atom.code == 0 and tail.Len() > 0:
+_set_text(d, part, tail_atom.node, tail)
+else:
+_detach_text(d, part, tail_atom.node)
+end
+end
+p := d._parts.Ref(part)
+run := xml.Parent(p.dom, head_atom.node)
+in_run := _is_w(p.dom, run, "r", d._prefix)
+rtl := in_run and _run_rtl(d, part, run)
+rest := last == first ? tail : ""
+if head_atom.code == 0 and (not in_run or _simple(value, rtl)):
+joined := _join3(head, value, rest)
+if joined.Len() > 0:
+_set_text(d, part, head_atom.node, joined)
+else:
+_detach_text(d, part, head_atom.node)
+end
+mem.Free(joined as void*)
+ret
+end
+if not in_run: ret end
+after := _new_run(d, part, run)
+if rest.Len() > 0:
+node := _append(d, part, after, "t")
+_set_text(d, part, node, rest)
+end
+mut ids := _element_ids(p.dom, run)
+defer ids.Free()
+mut seen := false
+repeat ids.Len() in k:
+if seen:
+xml.RemoveChild(p.dom, run, ids.Get(k))
+xml.Append(p.dom, after, ids.Get(k))
+end
+if ids.Get(k) == head_atom.node: seen = true end
+end
+if head.Len() > 0:
+_set_text(d, part, head_atom.node, head)
+else:
+_detach(d, part, head_atom.node)
+end
+has_strong := _first_strong(value) >= 0
+mut spans := _value_spans(value, rtl)
+defer spans.Free()
+mut at := run
+repeat spans.Len() in k:
+span := spans.Get(k)
+made := _new_run(d, part, run)
+if has_strong: _set_direction(d, part, made, span.rtl) end
+piece := str.Substr(value, span.start, span.size)
+_fill_run(d, part, made, piece)
+mem.Free(piece as void*)
+_insert_after(d, part, at, made)
+at = made
+end
+if not _empty_run(d, part, after): _insert_after(d, part, at, after) end
+if _empty_run(d, part, run): _detach(d, part, run) end
+end
+func _replace_paragraph(d &: Document, part: int, paragraph: int, find: str, value: str): int:
+mut atoms := Vector {} as Vector<_Atom>
+defer atoms.Free()
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
+_collect_atoms(d, part, paragraph, atoms, sb)
+text := str.BufStr(sb)
+defer mem.Free(text as void*)
+mut hits := Vector {} as Vector<int>
+defer hits.Free()
+mut from := 0
+until from < text.Len():
+at := str.IndexFrom(text, find, from)
+if at < 0: break end
+hits.Push(at)
+from = at + find.Len()
+end
+mut k := hits.Len() - 1
+until k >= 0:
+_replace_span(d, part, atoms, hits.Get(k), hits.Get(k) + find.Len(), value)
+k--
+end
+ret hits.Len()
+end
+func _paragraphs(x &: xml.Document, id: int, prefix: str, out &: Vector<int>):
+if _is_w(x, id, "p", prefix): out.Push(id) end
+mut ids := _element_ids(x, id)
+defer ids.Free()
+repeat ids.Len() in i: _paragraphs(x, ids.Get(i), prefix, out) end
+end
+func _has(list: Vector<int>, value: int): bool:
+repeat list.Len() in i:
+if list.Get(i) == value: ret true end
+end
+ret false
+end
+func _text_parts(d &: Document): Vector<int>:
+mut out := Vector {} as Vector<int>
+out.Push(d._main)
+kinds := ["/header", "/footer", "/footnotes", "/endnotes"]
+repeat len(kinds) in k:
+try:
+mut found := try _related(d, d._main, kinds[k])
+defer found.Free()
+repeat found.Len() in i:
+if not _has(out, found.Get(i)): out.Push(found.Get(i)) end
+end
+catch _e:
+continue
+end
+end
+ret out
+end
+@en "Replace"
+@fa "جایگزینی"
+pub func Replace(d &: Document, find: str, value: str): int:
+if d._main < 0 or find.Len() == 0: ret 0 end
+clean := _clean(value)
+defer mem.Free(clean as void*)
+mut total := 0
+mut parts := _text_parts(d)
+defer parts.Free()
+repeat parts.Len() in i:
+at := parts.Get(i)
+part := d._parts.Ref(at)
+if not part.parsed: continue end
+mut list := Vector {} as Vector<int>
+defer list.Free()
+_paragraphs(part.dom, xml.Root(part.dom), d._prefix, list)
+repeat list.Len() in k:
+count := _replace_paragraph(d, at, list.Get(k), find, clean)
+if count > 0: part.dirty = true end
+total += count
+end
+end
+ret total
+end
+package docx
+import archive
+import bidi
+import compress
+import conv
+import encoding.xml
+import mem
+import str
+const _W_ATTR := `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"`
+const _DECL := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
+const _REL_TYPES := "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+const _CT_MAIN := "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+const _CT_STYLES := "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"
+func _rtl_for(d &: Document, value: str): bool:
+if d.direction == bidi.DirRTL: ret true end
+if d.direction == bidi.DirLTR: ret false end
+ret _first_strong(value) == 1
+end
+func _insert_block(d &: Document, block: int):
+p := d._parts.Ref(d._main)
+body := _body(d)
+mut section := -1
+mut i := xml.ChildCount(p.dom, body) - 1
+until section < 0 and i >= 0:
+child := xml.ChildAt(p.dom, body, i)
+if _is_w(p.dom, child, "sectPr", d._prefix): section = child end
+if xml.IsElement(p.dom, child): break end
+i--
+end
+if section >= 0:
+xml.InsertBefore(p.dom, body, block, section)
+else:
+xml.Append(p.dom, body, block)
+end
+p.dirty = true
+end
+func _last_block_is_table(d &: Document): bool:
+p := d._parts.Ref(d._main)
+mut ids := _element_ids(p.dom, _body(d))
+defer ids.Free()
+mut i := ids.Len() - 1
+until i >= 0:
+if not _is_w(p.dom, ids.Get(i), "sectPr", d._prefix):
+ret _is_w(p.dom, ids.Get(i), "tbl", d._prefix)
+end
+i--
+end
+ret false
+end
+func _new_paragraph(d &: Document): int:
+made := _new(d, d._main, "p")
+_insert_block(d, made)
+ret made
+end
+func _is_paragraph(d &: Document, paragraph: int): bool:
+if d._main < 0: ret false end
+p := d._parts.Ref(d._main)
+if not xml.Exists(p.dom, paragraph): ret false end
+ret _is_w(p.dom, paragraph, "p", d._prefix)
+end
+func _make_rtl(d &: Document, paragraph: int):
+ppr := _properties(d, d._main, paragraph, "pPr")
+p := d._parts.Ref(d._main)
+if _child(p.dom, ppr, "bidi", d._prefix) >= 0: ret end
+made := _new(d, d._main, "bidi")
+_insert_ordered(d, d._main, ppr, made, [
+"adjustRightInd", "snapToGrid", "spacing", "ind", "contextualSpacing", "mirrorIndents",
+"suppressOverlap", "jc", "textDirection", "textAlignment", "textboxTightWrap", "outlineLvl",
+"divId", "cnfStyle", "rPr", "sectPr", "pPrChange"
+])
+end
+func _paragraph_rtl(d &: Document, paragraph: int): bool:
+p := d._parts.Ref(d._main)
+ppr := _child(p.dom, paragraph, "pPr", d._prefix)
+if ppr < 0: ret false end
+ret _on(p.dom, _child(p.dom, ppr, "bidi", d._prefix))
+end
+func _add_text(d &: Document, paragraph: int, value: str, style: TextStyle):
+clean := _clean(value)
+defer mem.Free(clean as void*)
+p := d._parts.Ref(d._main)
+before := _plain(p.dom, paragraph, d._prefix)
+if _first_strong(before) < 0 and _rtl_for(d, clean): _make_rtl(d, paragraph) end
+mem.Free(before as void*)
+if clean.Len() == 0: ret end
+base := _paragraph_rtl(d, paragraph)
+mut spans := _spans(clean, base)
+defer spans.Free()
+repeat spans.Len() in k:
+span := spans.Get(k)
+run := _append(d, d._main, paragraph, "r")
+rpr := _append(d, d._main, run, "rPr")
+if style.font != "":
+fonts := _append(d, d._main, rpr, "rFonts")
+_set_w(d, d._main, fonts, "ascii", style.font)
+_set_w(d, d._main, fonts, "hAnsi", style.font)
+_set_w(d, d._main, fonts, "cs", style.font)
+end
+if style.bold:
+_append(d, d._main, rpr, "b")
+_append(d, d._main, rpr, "bCs")
+end
+if style.italic:
+_append(d, d._main, rpr, "i")
+_append(d, d._main, rpr, "iCs")
+end
+if style.size > 0:
+half := conv.FormatInt((style.size * 2) as i64)
+_append_val(d, d._main, rpr, "sz", half)
+_append_val(d, d._main, rpr, "szCs", half)
+mem.Free(half as void*)
+end
+if span.rtl: _append(d, d._main, rpr, "rtl") end
+mut ids := _element_ids(p.dom, rpr)
+if ids.Len() == 0: xml.RemoveChild(p.dom, run, rpr) end
+ids.Free()
+piece := str.Substr(clean, span.start, span.size)
+_fill_run(d, d._main, run, piece)
+mem.Free(piece as void*)
+end
+end
+func _styles_part(d &: Document): int throw:
+mut found := try _related(d, d._main, "/styles")
+defer found.Free()
+if found.Len() > 0:
+try _parse_part(d, found.Get(0))
+ret found.Get(0)
+end
+folder := _dir_of(d._parts.Get(d._main).name)
+name := folder + "styles.xml"
+mem.Free(folder as void*)
+defer mem.Free(name as void*)
+mut at := _find_part(d, name)
+if at < 0:
+content := _DECL + "<w:styles " + _W_ATTR + "/>"
+at = _add_part(d, name, content)
+end
+try _parse_part(d, at)
+rooted := "/" + name
+defer mem.Free(rooted as void*)
+_id := try _relate(d, _REL_TYPES + "styles", rooted)
+try _content_type(d, "Override", rooted, _CT_STYLES)
+d._styles = at
+ret at
+end
+func _heading_style(d &: Document, level: int): str throw:
+at := try _styles_part(d)
+p := d._parts.Ref(at)
+root := xml.Root(p.dom)
+prefix := d._prefix
+mut used := false
+digit := conv.FormatInt(level as i64)
+defer mem.Free(digit as void*)
+mut wanted := "Heading" + digit
+mut normal := false
+repeat xml.ChildCount(p.dom, root) in i:
+style := xml.ChildAt(p.dom, root, i)
+if not _is_w(p.dom, style, "style", prefix): continue end
+id := _attr(p.dom, style, "styleId")
+if id == "Normal": normal = true end
+if id == wanted: used = true end
+if _attr(p.dom, style, "type") != "paragraph": continue end
+name := _child(p.dom, style, "name", prefix)
+if _heading_of_name(_attr(p.dom, name, "val")) == level: ret _keep(d, id) end
+end
+if used: wanted += "Salam" end
+id := _keep(d, wanted)
+style := _append(d, at, root, "style")
+_set_w(d, at, style, "type", "paragraph")
+_set_w(d, at, style, "styleId", id)
+label := "heading " + digit
+_append_val(d, at, style, "name", label)
+mem.Free(label as void*)
+if normal:
+_append_val(d, at, style, "basedOn", "Normal")
+_append_val(d, at, style, "next", "Normal")
+end
+_append(d, at, style, "qFormat")
+ppr := _append(d, at, style, "pPr")
+_append(d, at, ppr, "keepNext")
+spacing := _append(d, at, ppr, "spacing")
+_set_w(d, at, spacing, "before", "240")
+_set_w(d, at, spacing, "after", "120")
+outline := conv.FormatInt((level - 1) as i64)
+_append_val(d, at, ppr, "outlineLvl", outline)
+mem.Free(outline as void*)
+rpr := _append(d, at, style, "rPr")
+_append(d, at, rpr, "b")
+_append(d, at, rpr, "bCs")
+size := level == 1 ? "32" : level == 2 ? "28" : level == 3 ? "26" : "24"
+_append_val(d, at, rpr, "sz", size)
+_append_val(d, at, rpr, "szCs", size)
+part := d._parts.Ref(at)
+part.dirty = true
+ret id
+end
+func _plain_element(d &: Document, part: int, parent: int, name: str): int:
+p := d._parts.Ref(part)
+made := xml.CreateElement(p.dom, _keep(d, name))
+xml.Append(p.dom, parent, made)
+ret made
+end
+func _sibling_name(d &: Document, part: int, root: int, local: str): str:
+p := d._parts.Ref(part)
+prefix := xml.Prefix(p.dom, root)
+if prefix == "": ret _keep(d, local) end
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
+str.BufAppend(sb, prefix)
+str.BufAppend(sb, ":")
+str.BufAppend(sb, local)
+ret _own(d, str.BufStr(sb))
+end
+func _content_type(d &: Document, kind: str, name: str, mime: str) throw:
+at := _find_part(d, _CONTENT_TYPES)
+if at < 0:
+throw _fail(ErrorKind.Syntax, "docx.corrupt", "the content types part is missing")
+end
+try _parse_part(d, at)
+p := d._parts.Ref(at)
+root := xml.Root(p.dom)
+key := kind == "Default" ? "Extension" : "PartName"
+repeat xml.ChildCount(p.dom, root) in i:
+node := xml.ChildAt(p.dom, root, i)
+if xml.LocalName(p.dom, node) == kind and str.EqualFold(_attr(p.dom, node, key), name): ret end
+end
+made := _plain_element(d, at, root, _sibling_name(d, at, root, kind))
+_set(d, at, made, key, name)
+_set(d, at, made, "ContentType", mime)
+part := d._parts.Ref(at)
+part.dirty = true
+end
+func _relate(d &: Document, kind: str, target: str): str throw:
+rels_name := _rels_name(d._parts.Get(d._main).name)
+defer mem.Free(rels_name as void*)
+mut at := _find_part(d, rels_name)
+if at < 0:
+content := _DECL + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>`
+at = _add_part(d, rels_name, content)
+end
+try _parse_part(d, at)
+p := d._parts.Ref(at)
+root := xml.Root(p.dom)
+mut number := xml.ChildCount(p.dom, root) + 1
+mut id := ""
+until id == "":
+digits := conv.FormatInt(number as i64)
+candidate := "rId" + digits
+mem.Free(digits as void*)
+mut taken := false
+repeat xml.ChildCount(p.dom, root) in i:
+if _attr(p.dom, xml.ChildAt(p.dom, root, i), "Id") == candidate: taken = true end
+end
+if not taken:
+id = _keep(d, candidate)
+end
+mem.Free(candidate as void*)
+number++
+end
+made := _plain_element(d, at, root, _sibling_name(d, at, root, "Relationship"))
+_set(d, at, made, "Id", id)
+_set(d, at, made, "Type", kind)
+_set(d, at, made, "Target", target)
+part := d._parts.Ref(at)
+part.dirty = true
+ret id
+end
+func _new_into(d &: Document) throw:
+types := _DECL + `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` + `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` + `<Default Extension="xml" ContentType="application/xml"/>` + `<Override PartName="/word/document.xml" ContentType="` + _CT_MAIN + `"/>` + `<Override PartName="/word/styles.xml" ContentType="` + _CT_STYLES + `"/></Types>`
+root_rels := _DECL + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` + `<Relationship Id="rId1" Type="` + _REL_TYPES + `officeDocument" Target="word/document.xml"/>` + `</Relationships>`
+doc_rels := _DECL + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` + `<Relationship Id="rId1" Type="` + _REL_TYPES + `styles" Target="styles.xml"/></Relationships>`
+body := _DECL + "<w:document " + _W_ATTR + `><w:body><w:sectPr><w:pgSz w:w="11906" w:h="16838"/>` + `<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/>` + `</w:sectPr></w:body></w:document>`
+styles := _DECL + "<w:styles " + _W_ATTR + `><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Arial"/>` + `<w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="en-US" w:bidi="fa-IR"/></w:rPr></w:rPrDefault>` + `<w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="259" w:lineRule="auto"/></w:pPr></w:pPrDefault>` + `</w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal">` + `<w:name w:val="Normal"/><w:qFormat/></w:style></w:styles>`
+_a := _add_part(d, _CONTENT_TYPES, types)
+_b := _add_part(d, "_rels/.rels", root_rels)
+_c := _add_part(d, "word/document.xml", body)
+_e := _add_part(d, "word/_rels/document.xml.rels", doc_rels)
+_f := _add_part(d, "word/styles.xml", styles)
+try _load(d, Limits {})
+end
+@en "New"
+@fa "ساخت"
+pub func New(): Document:
+mut d := Document {}
+try:
+_new_into(d)
+catch _e:
+Free(d)
+end
+ret d
+end
+@en "AddParagraph"
+@fa "افزودن بند"
+pub func AddParagraph(d &: Document, value: str): int:
+if d._main < 0: ret -1 end
+made := _new_paragraph(d)
+_add_text(d, made, value, TextStyle {})
+ret made
+end
+@en "AddRun"
+@fa "افزودن تکه"
+pub func AddRun(d &: Document, paragraph: int, value: str, style: TextStyle): bool:
+if not _is_paragraph(d, paragraph): ret false end
+_add_text(d, paragraph, value, style)
+p := d._parts.Ref(d._main)
+p.dirty = true
+ret true
+end
+@en "AddHeading"
+@fa "افزودن سرتیتر"
+pub func AddHeading(d &: Document, value: str, level: int): int:
+if d._main < 0: ret -1 end
+depth := level < 1 ? 1 : level > 9 ? 9 : level
+mut id := ""
+try:
+id = try _heading_style(d, depth)
+catch _e:
+id = ""
+end
+made := _new_paragraph(d)
+if id != "":
+ppr := _properties(d, d._main, made, "pPr")
+_append_val(d, d._main, ppr, "pStyle", id)
+end
+_add_text(d, made, value, TextStyle {})
+ret made
+end
+@en "AddPageBreak"
+@fa "افزودن شکست‌صفحه"
+pub func AddPageBreak(d &: Document):
+if d._main < 0: ret end
+made := _new_paragraph(d)
+run := _append(d, d._main, made, "r")
+stop := _append(d, d._main, run, "br")
+_set_w(d, d._main, stop, "type", "page")
+end
+@en "AddTable"
+@fa "افزودن جدول"
+pub func AddTable(d &: Document, rows: Vector<Row>):
+if d._main < 0: ret end
+mut columns := 0
+mut sample := ""
+repeat rows.Len() in i:
+cells := rows.Get(i).cells
+if cells.Len() > columns: columns = cells.Len() end
+repeat cells.Len() in k:
+if sample == "" and _first_strong(cells.Get(k)) >= 0: sample = cells.Get(k) end
+end
+end
+if columns == 0: ret end
+if _last_block_is_table(d): _gap := _new_paragraph(d) end
+table := _new(d, d._main, "tbl")
+_insert_block(d, table)
+props := _append(d, d._main, table, "tblPr")
+if _rtl_for(d, sample): _append(d, d._main, props, "bidiVisual") end
+width := _append(d, d._main, props, "tblW")
+_set_w(d, d._main, width, "w", "0")
+_set_w(d, d._main, width, "type", "auto")
+borders := _append(d, d._main, props, "tblBorders")
+sides := ["top", "left", "bottom", "right", "insideH", "insideV"]
+repeat len(sides) in i:
+side := _append_val(d, d._main, borders, sides[i], "single")
+_set_w(d, d._main, side, "sz", "4")
+_set_w(d, d._main, side, "space", "0")
+_set_w(d, d._main, side, "color", "auto")
+end
+share := conv.FormatInt((9026 / columns) as i64)
+defer mem.Free(share as void*)
+grid := _append(d, d._main, table, "tblGrid")
+repeat columns:
+column := _append(d, d._main, grid, "gridCol")
+_set_w(d, d._main, column, "w", share)
+end
+repeat rows.Len() in i:
+cells := rows.Get(i).cells
+line := _append(d, d._main, table, "tr")
+repeat columns in k:
+cell := _append(d, d._main, line, "tc")
+cell_props := _append(d, d._main, cell, "tcPr")
+cell_width := _append(d, d._main, cell_props, "tcW")
+_set_w(d, d._main, cell_width, "w", share)
+_set_w(d, d._main, cell_width, "type", "dxa")
+paragraph := _append(d, d._main, cell, "p")
+if k < cells.Len(): _add_text(d, paragraph, cells.Get(k), TextStyle {}) end
+end
+end
+end
 @en "dom"
 @fa "دام"
 package dom
@@ -224072,6 +225952,12 @@ str.BufAppendChar(sb, 0x80 | ((cp >> 6) & 0x3F))
 str.BufAppendChar(sb, 0x80 | (cp & 0x3F))
 end
 end
+func doc_slice(rd &: Reader, at: int, n: int): str:
+size := n > 0 ? n : 0
+out := mem.MustAllocateZeroed((size + 1) as u64)
+if size > 0: mem.Copy(out, ((rd.text as void*) as i64 + (at as i64)) as void*, size as u64) end
+ret out as str
+end
 func scan_name(rd &: Reader, p: i8*, at: int, stop &: int): str:
 mut i := at
 mut width := 0
@@ -224091,7 +225977,7 @@ if c < 0 or not name_char_cp(c): break end
 i += width
 end
 stop = i
-ret str.Substr(rd.text, at, i - at)
+ret doc_slice(rd, at, i - at)
 end
 func skip_space(rd &: Reader, p: i8*, at: int): int:
 mut i := at
@@ -224345,7 +226231,7 @@ stop = rd.n
 ret ""
 end
 stop = i + 1
-ret str.Substr(rd.text, at + 1, i - at - 1)
+ret doc_slice(rd, at + 1, i - at - 1)
 end
 func read_declaration(d &: Document, rd &: Reader, p: i8*, at: int, err &: ReadFail): int:
 mut i := at + 5
@@ -224513,7 +226399,7 @@ fail_kind(err, at, ErrorKind.UnexpectedEnd, "xml.unclosed", "a comment is never 
 ret rd.n
 end
 if opts.keep_comments:
-id := CreateComment(d, own(d, str.Substr(rd.text, start, i - start)))
+id := CreateComment(d, own(d, doc_slice(rd, start, i - start)))
 place(d, rd, id, parent, at)
 end
 ret i + 3
@@ -224547,7 +226433,7 @@ ErrorKind.UnexpectedEnd,
 )
 ret rd.n
 end
-raw_data := str.Substr(rd.text, stop, close - stop)
+raw_data := doc_slice(rd, stop, close - stop)
 data := own(d, str.Trim(raw_data))
 release(raw_data)
 if opts.keep_instructions:
@@ -224570,7 +226456,7 @@ err, at, ErrorKind.UnexpectedEnd, "xml.unclosed", "a CDATA section is never clos
 )
 ret rd.n
 end
-id := CreateCData(d, own(d, str.Substr(rd.text, start, close - start)))
+id := CreateCData(d, own(d, doc_slice(rd, start, close - start)))
 place(d, rd, id, parent, at)
 ret close + 3
 end
@@ -224621,7 +226507,7 @@ ret rd.n
 end
 i += width
 end
-raw := str.Substr(rd.text, at, i - at)
+raw := doc_slice(rd, at, i - at)
 if parent == 0:
 outside := not all_space(raw)
 release(raw)
@@ -443887,7 +445773,9 @@ pub external_id: str = ""
 end
 salam-names-1
 3
-7502
+7522
+en2
+fa2
 en2
 fa2
 en2
@@ -444638,7 +446526,7 @@ en2
 fa2
 en2
 fa3
-7502
+7522
 ai19
 هوش مصنوعی8
 autograd30
@@ -444832,7 +446720,9 @@ transfer28
 upload27
 فرستنده پرونده3
 usb14
-یو اس بی3
+یو اس بی4
+docx6
+ورد3
 dom6
 دام8
 encoding14
@@ -445389,7 +447279,7 @@ webhook11
 وب هوک7
 webpush15
 اعلان وب3
-7502
+7522
 ai2
 ai8
 autograd8
@@ -445583,7 +447473,9 @@ transfer6
 upload6
 upload3
 usb3
-usb3
+usb4
+docx4
+docx3
 dom3
 dom8
 encoding8

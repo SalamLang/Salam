@@ -177,6 +177,10 @@ which, and `Free` or `Get` in a loop over different elements is never reported.
 Elements that are not containers, struct elements and pointer receivers are not
 tracked.
 
+A field of a struct literal is bound like a name: after
+`h := H { items = grid.Get(0) }`, growing `h.items` is growth of that element,
+also when the literal sits in a field of another literal.
+
 The result of a function or method that hands back a struct value (`ret
 this.cfg`) is a copy of the source struct: growing `c.items` afterwards is
 reported when `shelf.cfg.items` is read, like the container results above.
@@ -202,6 +206,10 @@ lambda body does (`sema_owncb.salam`):
   made where the lambda is written. Growing it inside the lambda leaves the
   outer name on the old storage, and a later use of the outer name is E258, as
   is returning while `this`, a parameter or a global still names that storage.
+
+A local of the lambda that copies the parameter or capture (`mut r := row`) is
+followed too, so `r.Push(n)` counts as growth of `row`. The local needs a name
+that is declared once in the lambda and is not assigned again.
 
 A parameter or capture that the lambda assigns, uses in a nested lambda or
 shadows is not followed.
@@ -245,7 +253,7 @@ callback called directly.
 Growth is also followed when the lambda is known at the call but the function is
 not one of those above, for a row bound to a name (`row := grid.Get(0)`, then
 `run(fill, row)`). The call passes a lambda or a name bound once to one, and
-the function, or a function it hands the callback and the row on to (four calls
+the function, or a function it hands the callback and the row on to (eight calls
 deep at most), passes the row to that callback. The function may be public,
 generic, `throw` or a method here, because only the lambda of this call is
 used. This only reports growth; it never turns a kept argument into a read. A
@@ -256,8 +264,9 @@ The lambda of the handing call may also be a parameter of the calling function,
 as in `apply(f, row)` where `f` was passed in. That function must be private,
 not generic, not a method and not `throw`, only called directly, every call must
 pass a lambda, a name bound once to one, or its own callback parameter that
-follows the same rules (four steps at most) for `f`, and `f` may only be called
-or passed by value to a declared function. The growth is reported when every one
+follows the same rules (any number of steps) for `f`, and `f` may only be called
+or passed by value to a declared function. A direct call `f(row)` in such a
+function is followed too, also when `f` is passed on elsewhere in it. The growth is reported when every one
 of those lambdas grows the row.
 
 Not covered: growth through any other function value (a parameter or a field

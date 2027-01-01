@@ -166,7 +166,7 @@ returns a default value:
 | `ScopeNodes`, `ScopeSkips`                | counters of the native scope engine      |
 | `Stop`, `HideWindow`, `ShowWindow`        | a page cannot close or hide its tab      |
 | `OnCloseRequest`, `OnSaveState`           | the handler is never called              |
-| `OnPause`, `OnResume`, `OnLowMemory`      | the handler is never called              |
+| `OnLowMemory`                             | the handler is never called              |
 | `KeyboardDismiss`                         | the browser owns the on screen keyboard  |
 | `SetBack`, `SetForward`, `SetAfterUpdate` | the page router owns history and updates |
 | `RunSteps`, `RunPage`                     | they drive a native window               |

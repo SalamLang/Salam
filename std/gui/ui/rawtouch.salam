@@ -1,0 +1,208 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import gui.style
+import gui.window
+
+mut _grab := -1
+mut _ptr := 0
+mut _pen_held := false
+mut _raw_busy := false
+mut _raw := Vector {} as Vector<_RawTouch>
+
+struct _RawTouch:
+    pub pointer: int = 0
+    pub uid: int = 0
+    pub x0: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub first: bool = false
+    pub moved: bool = false
+end
+
+func _grab_node(): int:
+    ret _grab < 0 ? -1 : _touch_node(_grab)
+end
+
+func _press_forget():
+    _fr_pause(false)
+    _touch_reset()
+    _raw.Clear()
+    _grab = -1
+    _pen_held = false
+    _raw_busy = false
+end
+
+func _press_cancel(x: f64, y: f64):
+    pressed := _e.last_click
+    held := _grab_node()
+    _grab = -1
+    _ := _bar_release()
+    _dd_cancel()
+    _widget_up()
+    _ := _map_release()
+    _e.capture = -1
+    _e.drag_sel = false
+    _set_active(-1)
+    _point_fire(
+        held >= 0 ? held : (pressed >= 0 ? pressed : _hit(x, y)), "pointercancel", _ptr, x, y
+    )
+end
+
+func _raw_index(pointer: int): int:
+    repeat _raw.Len() in i:
+        if _raw[i].pointer == pointer:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _raw_wanted(node: int): bool:
+    if node < 0 or _is_control(node) or _e.popup >= 0:
+        ret false
+    end
+    top := _top_dialog()
+    if top >= 0 and _ancestor_k(node, _K_DIALOG) != top:
+        ret false
+    end
+    mut n := node
+    until n >= 0:
+        if _e.cs[n].touch_action == style.KW_NONE:
+            ret true
+        end
+        n = _e.dom.nodes[n].parent
+    end
+    ret false
+end
+
+func _point_fire(node: int, kind: str, pointer: int, x: f64, y: f64):
+    if node < 0:
+        ret
+    end
+    _e.mx = x
+    _e.my = y
+    mut ev := _make_event(kind, node)
+    ev.pointer = pointer
+    _ := _fire_ev(node, ev, true)
+end
+
+func _fire_lost(node: int, pointer: int, x: f64, y: f64):
+    _point_fire(node, "pointercancel", pointer, x, y)
+    _point_fire(node, "touchcancel", pointer, x, y)
+end
+
+func _raw_down(ev: window.Event): bool:
+    node := _hit(ev.x, ev.y)
+    if not _raw_wanted(node):
+        ret false
+    end
+    if _tfling:
+        _touch_reset()
+    end
+    first := _raw.Len() == 0 and _tid < 0
+    _sh_hide()
+    _raw.Push(_RawTouch {
+        pointer = ev.pointer,
+        uid = _e.ctl[node].uid,
+        x0 = ev.x,
+        y0 = ev.y,
+        x = ev.x,
+        y = ev.y,
+        first = first
+    })
+    if first:
+        _set_active(node)
+        _set_focus(_focus_target(node), false)
+    end
+    _point_fire(node, "pointerdown", ev.pointer, ev.x, ev.y)
+    _point_fire(node, "touchstart", ev.pointer, ev.x, ev.y)
+    ret true
+end
+
+func _raw_end(at: int, ev: window.Event):
+    t := _raw[at]
+    node := _touch_node(t.uid)
+    _raw.RemoveAt(at)
+    if t.first:
+        _set_active(-1)
+    end
+    if ev.kind == window.EventKind.PointerLeave:
+        _fire_lost(node, ev.pointer, ev.x, ev.y)
+        ret
+    end
+    _point_fire(node, "pointerup", ev.pointer, ev.x, ev.y)
+    _point_fire(node, "touchend", ev.pointer, ev.x, ev.y)
+    here := _touch_node(t.uid)
+    if t.first and not t.moved and here >= 0:
+        _click(here, ev.modifiers, ev.clicks)
+    end
+end
+
+func _raw_event(ev: window.Event): bool:
+    _raw_busy = true
+    done := _raw_take(ev)
+    _raw_busy = false
+    ret done
+end
+
+func _raw_take(ev: window.Event): bool:
+    at := _raw_index(ev.pointer)
+    if ev.kind == window.EventKind.PointerDown:
+        if at >= 0:
+            _raw_end(at, window.Event {
+                kind = window.EventKind.PointerLeave,
+                pointer = ev.pointer,
+                x = ev.x,
+                y = ev.y
+            })
+        end
+        ret _raw_down(ev)
+    end
+    if at < 0:
+        ret false
+    end
+    if ev.kind != window.EventKind.PointerMove:
+        _raw_end(at, ev)
+        ret true
+    end
+    mut t := _raw.Ref(at)
+    t.x = ev.x
+    t.y = ev.y
+    dx := ev.x - t.x0
+    dy := ev.y - t.y0
+    if dx * dx + dy * dy > _T_SLOP * _T_SLOP:
+        t.moved = true
+    end
+    node := _touch_node(t.uid)
+    _point_fire(node, "pointermove", ev.pointer, ev.x, ev.y)
+    _point_fire(node, "touchmove", ev.pointer, ev.x, ev.y)
+    ret true
+end
+
+func _raw_cancel_all():
+    _raw_busy = true
+    until _raw.Len() > 0:
+        t := _raw[_raw.Len() - 1]
+        _raw_end(_raw.Len() - 1, window.Event {
+            kind = window.EventKind.PointerLeave,
+            pointer = t.pointer,
+            x = t.x,
+            y = t.y
+        })
+    end
+    _raw_busy = false
+end

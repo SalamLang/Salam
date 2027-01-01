@@ -1147,6 +1147,32 @@ const mHistoryBad = await see2([
   { role: "user", content: "carry on" },
 ]);
 check("messages format: a URL source in an earlier turn becomes a note", mHistoryBad.status === 200 && (await lastPrompt()).includes(UNUSABLE), mHistoryBad.json);
+const LEFT_PART = "[an earlier attachment was left out because it cannot be used]";
+const oldParts = await turns([
+  { role: "user", content: [say("listen"), { type: "input_audio", input_audio: { data: "AAAA", format: "wav" } }] },
+  { role: "assistant", content: "x" },
+  { role: "user", content: [{ type: "file", file: { file_id: "f1" } }] },
+  { role: "assistant", content: "x" },
+  { role: "user", content: "carry on" },
+]);
+const oldPartsPrompt = await lastPrompt();
+check("audio and file parts in earlier turns become a note", oldParts.status === 200 && times(oldPartsPrompt, LEFT_PART) === 2 && oldPartsPrompt.includes("listen") && !oldPartsPrompt.includes("AAAA"), { json: oldParts.json, prompt: oldPartsPrompt.slice(0, 600) });
+const pdfBlock = { type: "document", source: { type: "base64", media_type: "application/pdf", data: "JVBERi0x" } };
+const mOldPdf = await see2([
+  { role: "user", content: [say("read this"), pdfBlock, { type: "container_upload", file_id: "f1" }] },
+  { role: "assistant", content: [{ type: "tool_use", id: "toolu_pdf", name: "read", input: {} }] },
+  { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_pdf", content: [pdfBlock] }] },
+  { role: "assistant", content: "read" },
+  { role: "user", content: "carry on" },
+]);
+const mOldPdfPrompt = await lastPrompt();
+check("messages format: PDFs and other blocks in earlier turns become a note", mOldPdf.status === 200 && times(mOldPdfPrompt, LEFT_PART) === 3 && !mOldPdfPrompt.includes("JVBERi0x"), { json: mOldPdf.json, prompt: mOldPdfPrompt.slice(0, 900) });
+const mNewPdf = await see2([
+  { role: "user", content: "read it" },
+  { role: "assistant", content: [{ type: "tool_use", id: "toolu_pdf2", name: "read", input: {} }] },
+  { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_pdf2", content: [pdfBlock] }] },
+]);
+check("refused: a PDF in the newest tool result", mNewPdf.status === 400 && mNewPdf.error?.message.includes("Only text documents"), mNewPdf.json);
 const mRemote = await see2([{ role: "user", content: [{ type: "image", source: { type: "url", url: "https://example.com/a.png" } }] }]);
 check("messages format: a URL source is refused", mRemote.status === 400 && mRemote.error?.type === "invalid_request_error" && mRemote.error.message.includes("base64"), mRemote.json);
 const mPdf = await see2([{ role: "user", content: [{ type: "document", source: { type: "base64", media_type: "application/pdf", data: "JVBERi0x" } }] }]);

@@ -26,7 +26,7 @@ g_lo_small_names := [
 ]
 
 g_lo_small_markup := [
-    "<select", "<option", "<details", "<dialog", "<canvas", "--salam:"
+    "<select", "<option", "<details", "<dialog", "<canvas"
 ]
 
 func sm_view_name(word: str): bool:
@@ -46,6 +46,26 @@ func sm_view_name(word: str): bool:
         end
     end
     ret true
+end
+
+// sm_plain_marks tells if every marker in the page names one region: the marker
+// of an instance goes on with a place in its list.
+func sm_plain_marks(page: str): bool:
+    n := str.Len(page)
+    mut p := 0
+    until true:
+        q := str.IndexFrom(page, "--salam:", p)
+        if q < 0:
+            ret true
+        end
+        p = q + 8
+        until p < n and byte_at(page, p) >= 48 and byte_at(page, p) <= 57:
+            p++
+        end
+        if p == q + 8 or p + 1 >= n or byte_at(page, p) != 45 or byte_at(page, p + 1) != 45:
+            ret false
+        end
+    end
 end
 
 func sm_known_names(page: str, head: str): bool:
@@ -99,7 +119,7 @@ func sm_lines(text: str, name: str, keep: bool): str:
 end
 
 // SmallRuntimeFits tells if the page can run on the small runtime: every view
-// stands alone in the document and none of them holds rows inside rows, lists of
+// has one place in the page and none of them holds rows inside rows, lists of
 // options, instances with their own state or saved values. 'page' is the page script without a runtime.
 pub func SmallRuntimeFits(page: str): bool:
     if g_lo_wi_kind.Len() == 0 or RoutesActive() or LazyActive() or HookCount() > 0:
@@ -120,7 +140,7 @@ pub func SmallRuntimeFits(page: str): bool:
             ret false
         end
     end
-    ret sm_known_names(page, "salamWs") and sm_known_names(page, "__salam_")
+    ret sm_plain_marks(page) and sm_known_names(page, "salamWs") and sm_known_names(page, "__salam_")
 end
 
 // SmallRuntimeFields tells if a page draws fields that people type in.
@@ -135,12 +155,18 @@ pub func SmallRuntimeRows(page: str): bool:
     )
 end
 
+// SmallRuntimeNested tells if a view of the page draws the place of another one.
+pub func SmallRuntimeNested(page: str): bool:
+    ret str.Contains(page, "--salam:")
+end
+
 // SmallRuntime draws each view between its two markers and, on a change, moves
 // the new markup into the nodes that are already there. Nodes pair up in order
 // by name and id. 'fields' adds the lines that set what a field shows, 'rows' the
-// ones that find, move and draw rows by key.
+// ones that find, move and draw rows by key, 'nested' the ones for a view that
+// another view draws.
 pub func SmallRuntime(
-    views: Vector<str>, inits: Vector<str>, outside: bool, fields: bool, rows: bool
+    views: Vector<str>, inits: Vector<str>, outside: bool, fields: bool, rows: bool, nested: bool
 ): str:
     mut list := ""
     mut starts := ""
@@ -167,7 +193,7 @@ var __salam_again = 0;
     if g_lo_ws_std:
         s += StyleRuntimeJsFor()
     end
-    s += sm_lines(sm_lines(`function salamWsTouch() {
+    s += sm_lines(sm_lines(sm_lines(`function salamWsTouch() {
     if (!__salam_dirty.length) {
         Promise.resolve().then(__salam_flush);
     }
@@ -203,6 +229,28 @@ function __salam_kids(p, o, e, n) {
     while (n) {
         next = n.nextSibling;
 //<rows
+        while (o !== e && __salam_dead(o)) {
+            o = __salam_clear(p, o, o.nextSibling);
+        }
+//>rows
+//<nested
+        while (o !== e && o.nodeType === 8 && !__salam_wants(n, o.data)) {
+            o = __salam_clear(p, o, __salam_marks["/" + o.data].nextSibling);
+        }
+        if (n.nodeType === 8 && n.data[0] === "s") {
+            x = __salam_marks[n.data];
+            n = next.nextSibling;
+            if (x && x.parentNode === p) {
+                __salam_clear(p, o, x);
+                o = __salam_marks["/" + x.data].nextSibling;
+            } else {
+                p.insertBefore(next.previousSibling, o);
+                p.insertBefore(next, o);
+            }
+            continue;
+        }
+//>nested
+//<rows
         if (n.nodeType === 8) {
             o = __salam_list(p, o, e, +n.data);
             n = next;
@@ -214,6 +262,9 @@ function __salam_kids(p, o, e, n) {
 //<rows
             && x.__h === undefined
 //>rows
+//<nested
+            && x.nodeType !== 8
+//>nested
         ) {
             x = x.nextSibling;
         }
@@ -221,6 +272,9 @@ function __salam_kids(p, o, e, n) {
 //<rows
             && x.__h === undefined
 //>rows
+//<nested
+            && x.nodeType !== 8
+//>nested
         ) {
             o = __salam_clear(p, o, x).nextSibling;
             __salam_patch(x, n);
@@ -234,6 +288,40 @@ function __salam_kids(p, o, e, n) {
     }
     __salam_clear(p, o, e);
 }
+//<nested
+function __salam_wants(n, data) {
+    while (n && n.data !== data) {
+        n = n.nextSibling;
+    }
+    return n;
+}
+function __salam_seek(s, e) {
+    var w = document.createTreeWalker(s.parentNode, 128), all = [], c;
+    w.currentNode = s;
+    while ((c = w.nextNode()) && c !== e) {
+        if (c.data[0] === "s" && __salam_marks[c.data] !== c) {
+            __salam_marks[c.data] = c;
+            __salam_marks["/" + c.data] = c.nextSibling;
+            all.push(c);
+        }
+    }
+    all.forEach(__salam_mount);
+}
+function __salam_mount(c) {
+    var i = +c.data.slice(6);
+    __salam_last[i] = undefined;
+//<inits
+    try {
+        if (__salam_inits[i]) {
+            __salam_inits[i]();
+        }
+    } catch (x) {
+        console.error(x);
+    }
+//>inits
+    __salam_render(i);
+}
+//>nested
 function __salam_clear(p, o, e) {
     var next;
     while (o !== e) {
@@ -376,7 +464,9 @@ function __salam_parse(h) {
 function __salam_fill(n) {
     var w = document.createTreeWalker(n, 128), all = [], c;
     while ((c = w.nextNode())) {
-        all.push(c);
+        if (c.data > 0) {
+            all.push(c);
+        }
     }
     all.forEach(function (c) {
         __salam_list(c.parentNode, c.nextSibling, c.nextSibling, +c.data);
@@ -491,7 +581,11 @@ function __salam_list(p, o, e, count) {
 //>rows
 function __salam_render(i) {
     var s = __salam_marks["salam:" + i], e = __salam_marks["/salam:" + i], t, h = "";
-    if (!s || !e) {
+    if (!s || !e
+//<nested
+        || !s.isConnected
+//>nested
+    ) {
         return;
     }
 //<rows
@@ -524,6 +618,9 @@ function __salam_render(i) {
     t = document.createElement("template");
     t.innerHTML = h;
     __salam_kids(s.parentNode, s.nextSibling, e, t.content.firstChild);
+//<nested
+    __salam_seek(s, e);
+//>nested
 }
 (function () {
     var w = document.createTreeWalker(document, 128), c;
@@ -531,8 +628,16 @@ function __salam_render(i) {
         __salam_marks[c.data] = c;
     }
 })();
-`, "fields", fields), "rows", rows)
-    if any:
+`, "fields", fields), "rows", rows), "nested", nested)
+    s = sm_lines(s, "inits", any)
+    if nested:
+        s += `Object.values(__salam_marks).forEach(function (c) {
+    if (c.data[0] === "s" && c.isConnected) {
+        __salam_mount(c);
+    }
+});
+`
+    else any:
         s += `__salam_views.forEach(function (_view, i) {
     try {
         if (__salam_inits[i]) {

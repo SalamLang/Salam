@@ -205,7 +205,7 @@ Yes. `salam build app.salam --target=wasm32-wasi` produces a WASI preview 1 modu
 
 ### Does Salam compile to JavaScript?
 
-Yes. `salam build app.salam --platform=js` writes a minified JavaScript file, or a complete HTML page when the output ends in `.html`. The `dom` package gives access to elements, events and timers. Integers in `i64` and `u64` are exact BigInts on this backend, while `usize` stays a plain number.
+Yes. `salam build app.salam --platform=js` writes a minified JavaScript file, or a complete HTML page when the output ends in `.html`. A `page:` program built with `--platform=web` takes events and timers from the `gui.ui` package and changes the page through its variables. Integers in `i64` and `u64` are exact BigInts on this backend, while `usize` stays a plain number.
 
 ### Can I run Salam in the browser without installing anything?
 

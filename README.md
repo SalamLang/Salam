@@ -96,7 +96,7 @@ frame header appears once per frame, while body lines like `row 0` appear
 many times over, so the rare one is the frame boundary. Frames are then padded
 to equal height so playback never resizes the pane.
 
-Playback is driven by `dom.EveryFrame` - `requestAnimationFrame`, not
+Playback is driven by `ui.OnFrame` - `requestAnimationFrame`, not
 `setInterval` - so the frame rate follows the display and a background tab
 stops burning work rather than queueing up ticks. The bar above the output has
 previous/play/next, a scrubber, a frame counter, a frame-rate cycle (4 to 60

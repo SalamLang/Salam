@@ -88,8 +88,8 @@ Most of the functions are SSE2 and need no test. `Shuffle8` and `Align8` need
 Both read `cpuid` once and keep the answer.
 
 `std/crypto/sha2.salam` uses the SHA-256 instructions when `HasSha()` is true
-and the scalar core when it is not. Neither path branches or indexes memory on
-the data.
+and the scalar core when it is not. Neither path has a branch or a memory
+address that depends on the data.
 
 ## Seed compiler note
 

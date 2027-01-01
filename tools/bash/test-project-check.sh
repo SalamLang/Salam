@@ -1039,3 +1039,67 @@ end
 SRC
     broken "names of two languages beside another error" mixed components/badge.salam E301 E112
 fi
+
+drawn=$work/drawn
+mkdir -p "$drawn/pages" "$drawn/lib"
+if [ "$lang" = fa ]; then
+    cat >"$drawn/main.salam" <<'SRC'
+// زبان: فارسی
+صفحه:
+    عنوان = "آزمون"
+    نمای مسیر: پایان
+پایان
+SRC
+    cat >"$drawn/lib/util.salam" <<'SRC'
+// زبان: فارسی
+همگانی تابع دوبرابر(ن: صحیح): صحیح:
+    برگشت ن * گمشده
+پایان
+SRC
+    cat >"$drawn/pages/index.salam" <<'SRC'
+// زبان: فارسی
+فراخوانی ابزار "../lib/util.salam"
+
+همگانی بخش خانه:
+    پاراگراف:
+        محتوا = ابزار.دوبرابر(2)
+    پایان
+پایان
+SRC
+    cat >"$drawn/pages/_layout.salam" <<'SRC'
+// زبان: فارسی
+همگانی بخش پوسته:
+    خانه: پایان
+    نمای مسیر: پایان
+پایان
+SRC
+    broken "layout that draws the page component" drawn pages/_layout.salam 'lib/util.salam:' 'گمشده'
+else
+    cat >"$drawn/main.salam" <<'SRC'
+page:
+    title = "t"
+    Outlet: end
+end
+SRC
+    cat >"$drawn/lib/util.salam" <<'SRC'
+pub func Twice(n: int): int:
+    ret n * missing
+end
+SRC
+    cat >"$drawn/pages/index.salam" <<'SRC'
+include util "../lib/util.salam"
+
+pub component Home:
+    paragraph:
+        content = util.Twice(2)
+    end
+end
+SRC
+    cat >"$drawn/pages/_layout.salam" <<'SRC'
+pub component Shell:
+    Home: end
+    Outlet: end
+end
+SRC
+    broken "layout that draws the page component" drawn pages/_layout.salam 'lib/util.salam:' missing
+fi

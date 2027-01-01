@@ -3743,6 +3743,182 @@ func lo_draw_expand(
     expand_item(ex, a, out, attr, fr, dir, depth)
 end
 
+func lo_live_store(a &: at.Ast, target: int, value: bool): int:
+    lit := at.NewNode(a, at.AST_LITERAL)
+    copy_span(a, lit, target)
+    at.SetOp(a, lit, value ? tok.TK_KW_TRUE : tok.TK_KW_FALSE)
+    mut v := tok.ValueNone()
+    v.kind = tok.TV_BOOL
+    v.bval = value
+    at.SetTokenValue(a, lit, v)
+    asg := at.NewNode(a, at.AST_ASSIGN)
+    copy_span(a, asg, target)
+    at.SetOp(a, asg, tok.TK_ASSIGN)
+    mut an := at.Get(a, asg)
+    an.a = at.Clone(a, target)
+    an.b = lit
+    at.Put(a, asg, an)
+    ret asg
+end
+
+// The handler the page wrote for 'name' on this element, or 0.
+func lo_live_written(a &: at.Ast, container: int, name: str): int:
+    repeat at.ChildCount(a, container) in k:
+        c := at.Get(a, at.Child(a, container, k))
+        if c.kind != at.AST_LAYOUT_ATTR or c.a == 0:
+            continue
+        end
+        ei := sm.LayoutElemLookup(at.Get(a, container).name)
+        if str.Equals(c.name, name) or str.Equals(sm.LayoutAttrKeyFor(ei, c.name), name):
+            ret at.Child(a, container, k)
+        end
+    end
+    ret 0
+end
+
+func lo_live_done(done: Vector<int>, id: int): bool:
+    each d in done:
+        if d == id:
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_live_call(ex &: LoExpand, a &: at.Ast, blk: int, lam: int, vid: int): bool:
+    repeat at.ChildCount(a, ex.cur_prog) in i:
+        d := at.Get(a, at.Child(a, ex.cur_prog, i))
+        if d.kind != at.AST_FUNC_DEF or not str.Equals(d.name, at.Get(a, vid).name):
+            continue
+        end
+        if d.list.Len() > 1:
+            ret false
+        end
+        call := at.NewNode(a, at.AST_CALL)
+        copy_span(a, call, vid)
+        mut cn := at.Get(a, call)
+        cn.a = at.Clone(a, vid)
+        at.Put(a, call, cn)
+        each p in d.list:
+            param := at.Clone(a, p)
+            at.AddChild(a, lam, param)
+            at.AddChild(a, call, lo_ident(a, at.Get(a, param).name, vid))
+        end
+        stm := at.NewNode(a, at.AST_EXPR_STMT)
+        copy_span(a, stm, vid)
+        mut sn := at.Get(a, stm)
+        sn.a = call
+        at.Put(a, stm, sn)
+        at.AddChild(a, blk, stm)
+        ret true
+    end
+    ret false
+end
+
+// The handler that stores the state. When the page has its own handler for the
+// same event, that one runs right after, in the same handler.
+func lo_live_handler(
+    ex &: LoExpand, a &: at.Ast, iid: int, container: int, name: str, value: bool, done &: Vector<int>
+): int:
+    blk := at.NewNode(a, at.AST_BLOCK)
+    copy_span(a, blk, iid)
+    at.AddChild(a, blk, lo_live_store(a, at.Get(a, iid).a, value))
+    lam := at.NewNode(a, at.AST_LAMBDA)
+    copy_span(a, lam, iid)
+    own := lo_live_written(a, container, name)
+    if own != 0:
+        vid := lo_event_value(ex, a, at.Get(a, own).a)
+        if at.KindOf(a, vid) == at.AST_LAMBDA and at.Get(a, vid).a != 0:
+            ov := at.Get(a, vid)
+            each p in ov.list:
+                at.AddChild(a, lam, at.Clone(a, p))
+            end
+            repeat at.ChildCount(a, ov.a) in k:
+                at.AddChild(a, blk, at.Clone(a, at.Child(a, ov.a, k)))
+            end
+            done.Push(own)
+        else at.KindOf(a, vid) == at.AST_IDENTIFIER and lo_live_call(ex, a, blk, lam, vid):
+            done.Push(own)
+        end
+    end
+    mut ln := at.Get(a, lam)
+    ln.a = blk
+    at.Put(a, lam, ln)
+    attr := at.Clone(a, iid)
+    mut an := at.Get(a, attr)
+    an.name = name
+    an.a = lam
+    at.Put(a, attr, an)
+    ret attr
+end
+
+// 'focused = typing' is the attribute 'data focused = typing ? "1" : "0"', which
+// the page script or gui.ui acts on when it changes, and two handlers that write
+// what the element did back into 'typing'.
+func lo_live_expand(
+    ex &: LoExpand,
+    a &: at.Ast,
+    out &: Vector<int>,
+    iid: int,
+    container: int,
+    fr &: LoFrame,
+    dir: str,
+    depth: int,
+    done &: Vector<int>
+):
+    item := at.Get(a, iid)
+    live := lp.LiveAt(lp.LiveAttr(item.name))
+    el := at.Get(a, container)
+    if el.kind != at.AST_LAYOUT_ELEMENT:
+        lo_err_at(ex, a, iid, ex.cur_file, co.Format1(
+                i18.Tr("'%s' cannot be used inside 'if' or 'each': put it directly on the element"),
+                co.ArgStr(item.name)
+            ))
+        ex.errors++
+        ret
+    end
+    if live.media and not (str.Equals(el.name, "video") or str.Equals(el.name, "audio") or str.Equals(
+        el.name, "ویدیو"
+    ) or str.Equals(el.name, "صدا")):
+        lo_err_at(ex, a, iid, ex.cur_file, co.Format1(
+                i18.Tr("'%s' works only on a video or an audio"), co.ArgStr(item.name)
+            ))
+        ex.errors++
+        ret
+    end
+    if at.KindOf(a, item.a) == at.AST_LITERAL or at.KindOf(a, item.a) == at.AST_LAMBDA:
+        lo_err_at(ex, a, iid, ex.cur_file, co.Format1(
+                i18.Tr("'%s' needs a variable of the page or a condition on one, not a fixed value"),
+                co.ArgStr(item.name)
+            ))
+        ex.errors++
+        ret
+    end
+    g_lo_live_used = true
+    val := at.NewNode(a, at.AST_TERNARY)
+    copy_span(a, val, iid)
+    mut vn := at.Get(a, val)
+    vn.a = at.Clone(a, item.a)
+    vn.b = mk_str(a, "1", iid)
+    vn.c = mk_str(a, "0", iid)
+    at.Put(a, val, vn)
+    attr := at.Clone(a, iid)
+    mut an := at.Get(a, attr)
+    an.name = live.data
+    an.a = val
+    at.Put(a, attr, an)
+    expand_item(ex, a, out, attr, fr, dir, depth)
+    tk := at.KindOf(a, item.a)
+    if tk == at.AST_IDENTIFIER or tk == at.AST_MEMBER or tk == at.AST_INDEX:
+        expand_item(
+            ex, a, out, lo_live_handler(ex, a, iid, container, live.yes, true, done), fr, dir, depth
+        )
+        expand_item(
+            ex, a, out, lo_live_handler(ex, a, iid, container, live.no, false, done), fr, dir, depth
+        )
+    end
+end
+
 func expand_items(
     ex &: LoExpand,
     a &: at.Ast,
@@ -3761,9 +3937,21 @@ func expand_items(
         ex.too_deep = true
         ret
     end
+    mut done := Vector {} as Vector<int>
+    defer done.Free()
     repeat at.ChildCount(a, container) in i:
         cid := at.Child(a, container, i)
         ci := at.Get(a, cid)
+        if ci.kind == at.AST_LAYOUT_ATTR and lp.LiveAttr(ci.name) >= 0 and ci.a != 0:
+            lo_live_expand(ex, a, out, cid, container, fr, dir, depth, done)
+        end
+    end
+    repeat at.ChildCount(a, container) in i:
+        cid := at.Child(a, container, i)
+        ci := at.Get(a, cid)
+        if ci.kind == at.AST_LAYOUT_ATTR and ((lp.LiveAttr(ci.name) >= 0 and ci.a != 0) or lo_live_done(done, cid)):
+            continue
+        end
         if ci.kind == at.AST_LAYOUT_ATTR and is_bind_attr(ci.name) and ci.a != 0:
             lo_bind_expand(ex, a, out, cid, container, fr, dir, depth)
             continue

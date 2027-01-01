@@ -2889,7 +2889,9 @@ goes one way); events `view enter`/`view leave`. Numbers too: `scroll top`/`scro
 start` (box or `page:`), `selection start`/`selection end` (bytes, text field),
 `play position`/`volume` (f64, media). `open = asking` on `dialog`, `alert dialog`,
 `sheet`, `drawer`, `details` opens, closes and follows (a question before an
-action). Prefer them to `ui.ById`. A written
+action). The window is read with `page.width`, `page.height`, `page.compact`,
+`page.dark`, ... anywhere in a page (read-only, redrawn on resize). Prefer them
+to `ui.ById`. A written
 variable needs a visible type: a literal, a typed parameter or
 `value as Type` (`items := Vector {} as Vector<str>`). It works on the web
 too, in the page block built by `salam build --platform=web`: each instance renders

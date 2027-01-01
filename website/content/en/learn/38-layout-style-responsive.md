@@ -57,6 +57,8 @@ end
 
 An `if` can change style attributes, as on `nav`, or show and hide elements, as with the last paragraph. The page reads the window when it opens and again when the window is resized or a system setting changes, so the page follows. On the web a style `if` on the page, an element or a component that uses only `page` sizes and settings becomes a CSS `@media` rule, which applies before any script runs. In a native window the layout is computed again at the new size, so text keeps its size instead of being scaled with the window.
 
+The same names are values anywhere in a page or a component: in text, as in `content = "Width " + page.width`, in a number such as `width = page.width / 4`, in a parameter of a component and in a handler. What shows the value is drawn again when the window changes. A page can only read them: writing to `page.width` is an error (E497).
+
 Because `page` names the window, it cannot be a variable, parameter or loop name inside a page or a component (E253), and an unknown property such as `page.size` is reported as E254. The short words `compact`, `wide`, `dark`, `screen width` and the others still work in a style `if`.
 
 ## Other CSS at-rules {#at-rules}

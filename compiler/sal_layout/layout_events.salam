@@ -125,6 +125,9 @@ mut g_lo_ev_seq := 0
 mut g_lo_csp_texts := Vector {} as Vector<str>
 mut g_lo_csp_types := Vector {} as Vector<str>
 mut g_lo_takes_drops := false
+mut g_lo_live_used := false
+mut g_lo_live_types := Vector {} as Vector<str>
+mut g_lo_live_nums := Vector {} as Vector<str>
 
 func lo_csp_note(
     out: str, text: str
@@ -339,6 +342,34 @@ func lo_ev_is_drop(ei: int, name: str): bool:
     ret ai >= 0 and str.Equals(sm.LayoutAttrOut(ai), "ondrop")
 end
 
+// The events no browser, or not every browser, runs from an attribute.
+func lo_ev_note_live(ei: int, name: str):
+    ai := lo_ev_attr_id(ei, name)
+    out := ai < 0 ? "" : sm.LayoutAttrOut(ai)
+    each t in ["focusin", "focusout", "viewenter", "viewleave"]:
+        if str.Equals(out, "on" + t) and lo_bind_name_index(g_lo_live_types, t) < 0:
+            g_lo_live_types.Push(t)
+        end
+    end
+    if str.StartsWith(out, "onlive") and lo_bind_name_index(g_lo_live_types, out.Substr(2, out.Len() - 2)) < 0:
+        g_lo_live_types.Push(out.Substr(2, out.Len() - 2))
+    end
+end
+
+// The name is the one of the attribute in the page, without 'data-'.
+func lo_live_note_number(data: str):
+    name := str.Replace(data.Substr(5, data.Len() - 5), " ", "-")
+    if lo_bind_name_index(g_lo_live_nums, name) < 0:
+        g_lo_live_nums.Push(name)
+    end
+end
+
+// The events that bring a number of an element back carry it themselves.
+func lo_ev_is_live(ei: int, name: str): bool:
+    ai := lo_ev_attr_id(ei, name)
+    ret ai >= 0 and str.StartsWith(sm.LayoutAttrOut(ai), "onlive")
+end
+
 func lo_ev_prog_func_params(a &: at.Ast, prog: int, name: str): int:
     repeat at.ChildCount(a, prog) in i:
         did := at.Child(a, prog, i)
@@ -551,10 +582,15 @@ func lo_ev_rewrite_attr(
         call_text = lo_ev_hoist_expr(a, an.a, ids, true)
         attr_text = call_text.Copy()
     end
+    if lo_ev_is_live(ei, an.name):
+        call_text = str.Replace(call_text, "event.target.value || ''", "event.detail")
+        attr_text = str.Replace(attr_text, "event.target.value || ''", "event.detail")
+    end
     names.Push(call_text)
     if lo_ev_is_drop(ei, an.name):
         g_lo_takes_drops = true
     end
+    lo_ev_note_live(ei, an.name)
     if lo_ev_is_submit(ei, an.name):
         attr_text = K_LO_EV_NO_RELOAD + attr_text
     end
@@ -669,6 +705,89 @@ func lo_hook_hoist(a &: at.Ast, lam: int, name: str, ids &: Vector<int>):
     ids.Push(fid)
 end
 
+// A number the page holds for an element, both ways. Places in a text are
+// counted in bytes, as 'Len' and 'Substr' count them.
+func lo_live_numbers(): str:
+    if g_lo_live_nums.Len() == 0:
+        ret ""
+    end
+    mut names := ""
+    each i, n in g_lo_live_nums:
+        names += (i > 0 ? "," : "") + `"` + n + `"`
+    end
+    ret "(function () {\n    var names = [" + names + `];
+    var d = document, near = 0.0005;
+    var any = names.map(function (k) { return "[data-" + k + "]"; }).join(",");
+    function bytes(s, n) { return new TextEncoder().encode(s.slice(0, n)).length; }
+    function place(s, n) {
+        var i = 0;
+        for (; i < s.length && n > 0; i++) {
+            var c = s.codePointAt(i);
+            n -= c < 128 ? 1 : c < 2048 ? 2 : c < 65536 ? 3 : 4;
+            if (c > 65535) { i++; }
+        }
+        return i;
+    }
+    function box(el) { return el.hasAttribute("data-whole") ? d.scrollingElement : el; }
+    function get(el, k) {
+        if (k === "scroll-top") { return Math.round(box(el).scrollTop); }
+        if (k === "scroll-start") { return Math.abs(Math.round(box(el).scrollLeft)); }
+        if (k === "selection-start") { return bytes(el.value, el.selectionStart || 0); }
+        if (k === "selection-end") { return bytes(el.value, el.selectionEnd || 0); }
+        return Math.round((k === "volume" ? el.volume : el.currentTime) * 1000) / 1000;
+    }
+    function set(el, k, v) {
+        if (k === "scroll-top") { box(el).scrollTop = v; }
+        if (k === "scroll-start") { box(el).scrollLeft = getComputedStyle(box(el)).direction === "rtl" ? -v : v; }
+        if (k === "volume") { el.volume = Math.min(1, Math.max(0, v)); }
+        if (k === "play-position") { el.currentTime = Math.max(0, v); }
+        if (k.indexOf("selection") === 0 && el.selectionStart !== null) {
+            var at = place(el.value, v), first = k === "selection-start";
+            el.setSelectionRange(first ? at : Math.min(at, el.selectionStart), first ? Math.max(at, el.selectionEnd) : at);
+        }
+    }
+    function tell(el) {
+        names.forEach(function (k) {
+            if (!el.hasAttribute("data-" + k)) { return; }
+            var now = get(el, k);
+            if (Math.abs(now - el["__salam_" + k]) < near) { return; }
+            el["__salam_" + k] = now;
+            el.dispatchEvent(new CustomEvent("live" + k.replace("-", ""), { detail: String(now) }));
+        });
+    }
+    function look(el) {
+        var moved = false;
+        names.forEach(function (k) {
+            var v = parseFloat(el.getAttribute("data-" + k));
+            if (isNaN(v) || Math.abs(v - el["__salam_" + k]) < near) { return; }
+            el["__salam_" + k] = v;
+            moved = true;
+            if (Math.abs(v - get(el, k)) >= near) { set(el, k, v); }
+        });
+        if (moved) { tell(el); }
+    }
+    function all(n) {
+        if (n.nodeType !== 1) { return; }
+        if (n.matches(any)) { look(n); }
+        n.querySelectorAll(any).forEach(look);
+    }
+    "scroll selectionchange select input keyup pointerup timeupdate seeking pause volumechange".split(" ").forEach(function (t) {
+        d.addEventListener(t, function (e) {
+            if (e.target === d && t === "scroll") { d.querySelectorAll("[data-whole]").forEach(tell); return; }
+            var el = e.target === d ? d.activeElement : e.target;
+            if (el && el.matches && el.matches(any)) { tell(el); }
+        }, true);
+    });
+    new MutationObserver(function (list) {
+        list.forEach(function (m) {
+            if (m.type === "attributes") { look(m.target); } else { m.addedNodes.forEach(all); }
+        });
+    }).observe(d, { subtree: true, childList: true, attributes: true, attributeFilter: names.map(function (k) { return "data-" + k; }) });
+    all(d.documentElement);
+})();
+`
+end
+
 pub func WindowMember(name: str): bool:
     ret lo_window_member(name)
 end
@@ -759,6 +878,101 @@ pub func DropScript(): str:
     ret s
 end
 
+// LiveScript acts on the data attributes of 'focused', 'paused' and 'in view'
+// when they appear or change, tells when an element comes into view and leaves
+// it, and runs handlers that the browser does not know as attributes.
+pub func LiveScript(): str:
+    if not g_lo_live_used and g_lo_live_types.Len() == 0 and g_lo_live_nums.Len() == 0:
+        ret ""
+    end
+    views := lo_bind_name_index(g_lo_live_types, "viewenter") >= 0 or
+        lo_bind_name_index(g_lo_live_types, "viewleave") >= 0
+    mut s := ""
+    if g_lo_live_types.Len() > 0 and not CspStrict():
+        mut types := ""
+        each i, t in g_lo_live_types:
+            types += (i > 0 ? "," : "") + `"` + t + `"`
+        end
+        s += "[" + types + `].forEach(function (t) {
+    var p = document.createElement("p");
+    p.setAttribute("on" + t, "this.ran=1");
+    p.dispatchEvent(new Event(t));
+    if (p.ran) { return; }
+    document.addEventListener(t, function (e) {
+        for (var el = e.target; el && el.getAttribute; el = e.bubbles ? el.parentElement : null) {
+            var code = el.getAttribute("on" + t);
+            if (code) {
+                p.setAttribute("onclick", code);
+                p.onclick.call(el, e);
+                if (e.cancelBubble) { return; }
+            }
+        }
+    }, true);
+});
+`
+    end
+    s += lo_live_numbers()
+    if not g_lo_live_used and not views:
+        ret s
+    end
+    s += `(function () {
+    var d = document;
+    var names = ["focused", "paused", "in-view"];
+    var any = "[data-focused],[data-paused],[data-in-view]";
+`
+    if views:
+        s += `    any += ",[onviewenter],[onviewleave],[` + K_LO_CSP_ATTR + `viewenter],[` + K_LO_CSP_ATTR + `viewleave]";
+    var eye = new IntersectionObserver(function (list) {
+        list.forEach(function (x) {
+            var el = x.target, was = !!el.__salam_seen;
+            el.__salam_seen = x.isIntersecting;
+            if (was !== x.isIntersecting) {
+                el.dispatchEvent(new CustomEvent(was ? "viewleave" : "viewenter"));
+            }
+        });
+    });
+`
+    end
+    s += `    function look(el) {
+`
+    if views:
+        s += `        if (!el.__salam_eye) { el.__salam_eye = true; eye.observe(el); }
+`
+    end
+    s += `        names.forEach(function (k) {
+            var v = el.getAttribute("data-" + k), old = el["__salam_" + k], on = v === "1";
+            if (v === null || v === old) { return; }
+            el["__salam_" + k] = v;
+            if (k === "focused") {
+                var has = d.activeElement === el;
+                if (on && !has) { el.focus(); }
+                if (!on && has && old && d.hasFocus()) { el.blur(); }
+            } else if (k === "in-view") {
+                if (on && !el.__salam_seen) { el.scrollIntoView({ block: "nearest", inline: "nearest" }); }
+            } else if (on) {
+                if (!el.paused) { el.pause(); }
+            } else if (el.paused) {
+                var r = el.play();
+                if (r) { r.catch(function () { if (el.paused) { el.dispatchEvent(new Event("pause")); } }); }
+            }
+        });
+    }
+    function all(n) {
+        if (n.nodeType !== 1) { return; }
+        if (n.matches(any)) { look(n); }
+        n.querySelectorAll(any).forEach(look);
+    }
+    new MutationObserver(function (list) {
+        list.forEach(function (m) {
+            if (m.type === "attributes") { look(m.target); } else { m.addedNodes.forEach(all); }
+        });
+    }).observe(d, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-focused", "data-paused", "data-in-view"] });
+    all(d.documentElement);
+})();
+`
+    ret s
+end
+
 pub func CspScript(): str:
     if g_lo_csp_texts.Len() == 0:
         ret ""
@@ -780,7 +994,7 @@ pub func CspScript(): str:
         s += "\"" + g_lo_csp_types.Get(j) + "\""
     end
     s += "];\n"
-    s += "var __salam_csp_nb = \"abort blur error focus load mouseenter mouseleave pointerenter pointerleave scroll toggle unload loadstart loadeddata loadedmetadata canplay canplaythrough play playing pause ended emptied stalled suspend waiting seeked seeking timeupdate volumechange ratechange durationchange progress resize\";\n"
+    s += "var __salam_csp_nb = \"abort blur error focus load mouseenter mouseleave pointerenter pointerleave scroll toggle unload loadstart loadeddata loadedmetadata canplay canplaythrough play playing pause ended emptied stalled suspend waiting seeked seeking timeupdate volumechange ratechange durationchange progress resize viewenter viewleave livescrolltop livescrollstart liveselectionstart liveselectionend liveplayposition livevolume\";\n"
     s += "__salam_csp_t.forEach(function (t) {\n"
     s += "    var attr = \"" + K_LO_CSP_ATTR + "\" + t;\n"
     s += "    var cap = (\" \" + __salam_csp_nb + \" \").indexOf(\" \" + t + \" \") >= 0;\n"

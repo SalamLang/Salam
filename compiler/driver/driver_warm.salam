@@ -38,9 +38,11 @@ const K_WARM_ANSWERED := 113
 const K_WARM_REPLY_FD := 200
 const K_WARM_PATIENCE := 10000
 const K_WARM_KEPT := "salam-warm-1"
+const K_WARM_RUN := "interp"
 
 mut g_warm_note := ""
 mut g_warm_wrote := ""
+mut g_warm_page := ""
 mut g_warm_early := false
 mut g_warm_ready := false
 mut g_warm_wants := ""
@@ -109,6 +111,7 @@ func warm_sema(
     mut s := g_warm_sema
     s.log = lgr
     _g := sm.Rebind(s, path, lang)
+    sm.SetEntry(s, path)
     sm.SetNodeFloor(s, floor)
     ret s
 end
@@ -122,14 +125,11 @@ func warm_free(s &: sm.Sema, a &: at.Ast):
     end
 end
 
-// warm_wrote tells the helper which std this build used: its packages, and
-// after a '+' the place of each function it reached.
-func warm_wrote(
+// warm_used names the std a build used: its settings and packages, and after a
+// '+' the place of each function it reached.
+func warm_used(
     opt &: Dr, a &: at.Ast, s &: sm.Sema, prog: int, path: str, lang: str, mode: str, quick: bool
-):
-    if str.Len(g_warm_note) == 0:
-        ret
-    end
+): str:
     mut b := str.NewBuilder()
     str.BufAppend(b, warm_settings(opt, mode, quick))
     if str.Equals(mode, "native"):
@@ -139,7 +139,7 @@ func warm_wrote(
     else:
         mut paths := Vector {} as Vector<str>
         defer paths.Free()
-        js_import_paths(a, prog, dir_of(path), lang, paths)
+        js_import_paths(a, prog, dir_of(path), lang, paths, false)
         core := sm.CorePath(s)
         if str.Len(core) > 0:
             str.BufAppend(b, core + "\n")
@@ -158,8 +158,19 @@ func warm_wrote(
     each at_place in sm.StdReached(s, a):
         str.BufAppend(b, "+" + at_place + "\n")
     end
-    g_warm_wrote = str.BufStr(b)
+    out := str.BufStr(b)
     str.BufFree(b)
+    ret out
+end
+
+// warm_wrote tells the helper which std this build used.
+func warm_wrote(
+    opt &: Dr, a &: at.Ast, s &: sm.Sema, prog: int, path: str, lang: str, mode: str, quick: bool
+):
+    if str.Len(g_warm_note) == 0:
+        ret
+    end
+    g_warm_wrote = warm_used(opt, a, s, prog, path, lang, mode, quick)
     _w := io.WriteFile(g_warm_note, g_warm_wrote)
     if not str.Equals(mode, "native"):
         g_warm_note = ""
@@ -200,10 +211,19 @@ func warm_covers(wants: str): bool:
     if not g_warm_ready:
         ret str.Equals(wants, g_warm_wants)
     end
+    ret warm_same(g_warm_wants, wants, true)
+end
+
+// warm_has reports that everything in 'wants' is loaded, whatever else is.
+func warm_has(loaded: str, wants: str): bool:
+    ret warm_same(loaded, wants, false)
+end
+
+func warm_same(loaded: str, wants: str, exact: bool): bool:
     mut have := HashMap {} as HashMap<str, bool>
     defer have.Free()
     mut packages := 0
-    each line in str.Split(g_warm_wants, "\n"):
+    each line in str.Split(loaded, "\n"):
         have.Put(line, true)
         packages += warm_is_package(line) ? 1 : 0
     end
@@ -213,7 +233,7 @@ func warm_covers(wants: str): bool:
         end
         packages -= warm_is_package(line) ? 1 : 0
     end
-    ret packages == 0
+    ret packages == 0 or not exact
 end
 
 func warm_load(wants: str):
@@ -248,16 +268,21 @@ func warm_load(wants: str):
         defines.Push(head.Get(i + 3))
     end
     native := str.Equals(head.Get(0), "native")
+    run := str.Equals(head.Get(0), K_WARM_RUN)
     lgr := lg.New(lg.LOG_ERROR, false)
     g_warm_ast = at.NewAst()
     g_warm_sema = sm.New(lgr, "<std>", "en")
-    sm.SetCc(g_warm_sema, cc.TableBuild(native ? head.Get(2) : cc.JS_TARGET, defines))
+    if run:
+        sm.SetCc(g_warm_sema, cc.TableBuild("", cc.InterpDefines(defines)))
+    else:
+        sm.SetCc(g_warm_sema, cc.TableBuild(native ? head.Get(2) : cc.JS_TARGET, defines))
+    end
     sm.SetStdQuick(str.Equals(head.Get(1), "quick"))
     if native:
         sm.SetSkipUnreachedStd(g_warm_sema, true)
         sm.DceReset()
         sm.DceEnable()
-    else:
+    else not run:
         page_std_mode(
             g_warm_sema, str.Equals(head.Get(0), "skip"), not str.Equals(head.Get(1), "quick")
         )
@@ -505,8 +530,9 @@ end
 // The answers carry the tag of the request, because a build whose page failed
 // does not wait for its own.
 func warm_srv_ask(dir: str, line: str, log: str): bool:
-    if not g_warm_forked or g_warm_srv_state != 1 or str.Contains(dir + line + log, "\n") or
-        str.Contains(dir + line + log, "\t"):
+    if not g_warm_forked or g_warm_srv_state != 1 or str.Contains(
+        dir + line + log, "\n"
+    ) or str.Contains(dir + line + log, "\t"):
         ret false
     end
     g_warm_srv_tag = str.FromInt(os.Pid() as i64)
@@ -670,6 +696,60 @@ func warm_keep_page():
     _v := i18.LayoutValue("auto")
     js_small_keep()
     lo.KeepGenerators()
+end
+
+// SourceTree gives the tree for a program that the interpreter runs from its
+// source. 'loaded' tells whether std is in it already.
+pub func SourceTree(loaded &: bool): at.Ast:
+    g_warm_page = ""
+    mut opt := Dr {}
+    loaded = warm_fits(opt, K_WARM_RUN, false)
+    ret loaded ? g_warm_ast : at.NewAst()
+end
+
+// SourceSema gives the Sema that goes with such a tree.
+pub func SourceSema(
+    lgr: lg.Logger, path: str, lang: str, floor: int, loaded: bool
+): sm.Sema:
+    if not loaded:
+        ret sm.New(lgr, path, lang)
+    end
+    mut opt := Dr {}
+    s := warm_sema(lgr, opt, K_WARM_RUN, false, path, lang, floor)
+    warm_forget()
+    ret s
+end
+
+// SourceUsed notes the std such a program used, for StdWants.
+pub func SourceUsed(
+    a &: at.Ast, s &: sm.Sema, prog: int, path: str, lang: str, loaded: bool
+):
+    mut opt := Dr {}
+    used := warm_used(opt, a, s, prog, path, lang, K_WARM_RUN, false)
+    if not loaded or not warm_has(g_warm_wants, used):
+        g_warm_page = used
+    end
+end
+
+// StdWants names the std the last build from source used and did not find
+// loaded, or is empty when all of it was.
+pub func StdWants(): str:
+    ret g_warm_page
+end
+
+// StdLoad loads that std, so the next build from source starts with it. The
+// loaded tree is good for one build: the caller copies its memory after this
+// and puts the copy back before each one, as the helper forks for each one.
+pub func StdLoad(wants: str): bool:
+    g_warm_page = ""
+    if g_warm_ready:
+        ret warm_add(wants)
+    end
+    warm_load(str.Clone(wants))
+    if g_warm_ready and not str.StartsWith(wants, K_WARM_RUN + "\t"):
+        lo.KeepGenerators()
+    end
+    ret g_warm_ready
 end
 
 // WarmSettingUp is true while the helper runs a command line only for the

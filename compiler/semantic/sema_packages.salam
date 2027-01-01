@@ -181,6 +181,67 @@ func sema_record_links(s &: Sema, a &: at.Ast, prog: int, path: str, pack: int):
     s.flinks.Push(f)
 end
 
+func focus_on(s &: Sema): bool:
+    ret str.Len(g_sm_focus) > 0 and not g_sm_focus_rests and s.skip_std
+end
+
+func focus_file(path: str): bool:
+    if g_sm_focus_seen.Has(path):
+        ret g_sm_focus_seen.Get(path)
+    end
+    same := str.Equals(os.RealPath(path), g_sm_focus)
+    g_sm_focus_seen.Put(str.Clone(path), same)
+    ret same
+end
+
+func focus_enter(s &: Sema, program: int):
+    if s.in_pkg or not focus_on(s):
+        ret
+    end
+    s.focus_ctx = s.lazy_global.Len()
+    s.lazy_cur = s.focus_ctx
+    s.lazy_global.Push(s.global)
+    s.lazy_prog.Push(program)
+    s.lazy_dir.Push(s.dir)
+    s.lazy_pkg.Push(s.pkg)
+    s.lazy_lang.Push(s.lang)
+    s.lazy_file.Push(s.file)
+end
+
+func focus_skips(s &: Sema, a &: at.Ast, did: int, owner: int): bool:
+    if s.focus_ctx < 0 or s.in_pkg or owner != 0 or focus_file(s.file):
+        ret false
+    end
+    d := at.At(a, did)
+    if str.StartsWith(d.name, "__salam_stub_"):
+        ret true
+    end
+    if str.Equals(d.name, "main") or str.Equals(d.name, lp.EntryFor(s.lang)):
+        ret false
+    end
+    ret not d.synthetic and not str.StartsWith(d.name, "__")
+end
+
+func focus_elsewhere(s &: Sema): bool:
+    ret focus_on(s) and not focus_file(s.file)
+end
+
+func focus_leave(s &: Sema, a &: at.Ast, program: int):
+    if s.focus_ctx < 0 or s.in_pkg or g_srv_mode != SRV_MODE_WEB:
+        ret
+    end
+    mut kept := Vector {} as Vector<int>
+    each did in at.Get(a, program).list:
+        if s.lazy_idx.Has(did) and not sig_at(s, s.lazy_sig.Get(s.lazy_idx.Get(did))).checked:
+            continue
+        end
+        kept.Push(did)
+    end
+    mut pn := at.Get(a, program)
+    pn.list = kept
+    at.Put(a, program, pn)
+end
+
 func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     if s.needs_system_libs:
         ret 0
@@ -234,7 +295,7 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     end
     pack := lx.Detect(sf, fb)
     mut toks := tok.StreamNew(path)
-    heads := s.skip_std and pkg_in_stdlib(path)
+    heads := s.skip_std and (pkg_in_stdlib(path) or focus_on(s))
     lx_ok := heads ? lx.RunHeads(s.log, pack, sf, toks) : lx.Run(s.log, pack, sf, toks)
     mut prog := 0
     ps_ok := ps.Run(s.log, toks, a, prog)
@@ -359,12 +420,12 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     s.lam = Vector {} as Vector<LambdaCtx>
     s.match_yield_collect = Vector {} as Vector<MatchYield>
     s.in_pkg = true
-    s.skip_bodies = s.skip_std and pkg_in_stdlib(path)
+    s.skip_bodies = heads
     s.defer_insts = s.skip_bodies and not s.skip_codegen
     if s.skip_bodies:
         if lg.Enabled(s.log, lg.LOG_DEBUG):
             lg.Log(
-                s.log, lg.PH_SEMANTIC, lg.LOG_DEBUG, "deferring body checks of std package " + path
+                s.log, lg.PH_SEMANTIC, lg.LOG_DEBUG, "deferring body checks of package " + path
             )
         end
         s.lazy_cur = s.lazy_global.Len()
@@ -395,7 +456,7 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
         else:
             sema_check_pass(s, a, prog)
         end
-        if g_sm_strict_pkgs and not diff_skips(s) and not pkg_in_stdlib(path):
+        if g_sm_strict_pkgs and not diff_skips(s) and not heads and not pkg_in_stdlib(path):
             CheckDomRefs(s, a, prog)
             if not s.relax_unused:
                 sema_check_unused_funcs(s, a)
@@ -607,7 +668,7 @@ func tables_check(s &: Sema, a &: at.Ast):
 end
 
 func lazy_demand_value(s &: Sema, a &: at.Ast, fsym: int):
-    if not s.skip_codegen:
+    if not s.skip_codegen and s.focus_ctx < 0:
         ret
     end
     each sigid in sym_at(s, fsym).overloads:
@@ -785,7 +846,7 @@ func lazy_check_entry(s &: Sema, a &: at.Ast, e: int):
     s.requal = false
     s.lam = Vector {} as Vector<LambdaCtx>
     s.match_yield_collect = Vector {} as Vector<MatchYield>
-    s.in_pkg = true
+    s.in_pkg = ctx != s.focus_ctx
     s.skip_bodies = false
     save_lazy_cur := s.lazy_cur
     save_lazy_pos := s.lazy_pos
@@ -1272,7 +1333,7 @@ func sema_check_unused_imports(s &: Sema, a &: at.Ast):
             continue
         end
         bv := sym_at(s, bind)
-        if bv.kind != SYM_PACKAGE or bv.used or pruned_somewhere(s, a, local):
+        if bv.kind != SYM_PACKAGE or bv.used or focus_elsewhere(s) or pruned_somewhere(s, a, local):
             continue
         end
         mut rf := fix_at(span_of(a, iid))

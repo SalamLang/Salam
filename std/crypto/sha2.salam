@@ -13,6 +13,8 @@
 
 package crypto
 
+import cpu.lanes
+
 const SHA2_SHA256_SIZE := 32
 const SHA2_SHA384_SIZE := 48
 const SHA2_SHA512_SIZE := 64
@@ -309,7 +311,73 @@ func _sha2_words_of(p: void*, w: u32*, n: int):
     repeat n in t: w[t] = _sha2_word(p as u8*, t * 4) end
 end
 
+if SALAM_ARCH_X64:
+    func _sha256_lanes(h: void*, src: void*, from: int, count: int):
+        flip := lanes.Join(0x0405060700010203, 0x0C0D0E0F08090A0B)
+        k := SHA2_K256 as void*
+        x := lanes.Shuffle32(lanes.Load(h, 0), 0xB1)
+        y := lanes.Shuffle32(lanes.Load(h, 16), 0x1B)
+        mut ab := lanes.Align8(x, y, 8)
+        mut cd := lanes.ZipLow64(y, lanes.Shuffle32(x, 0xEE))
+        mut at := from as i64
+        repeat count:
+            ab0 := ab
+            cd0 := cd
+            mut w0 := lanes.Shuffle8(lanes.Load(src, at), flip)
+            mut w1 := lanes.Shuffle8(lanes.Load(src, at + 16), flip)
+            mut w2 := lanes.Shuffle8(lanes.Load(src, at + 32), flip)
+            mut w3 := lanes.Shuffle8(lanes.Load(src, at + 48), flip)
+            mut wk := 0 as u128
+            wk = lanes.Add32(w0, lanes.Load(k, 0))
+            cd = lanes.Sha256Rounds(cd, ab, wk)
+            ab = lanes.Sha256Rounds(ab, cd, lanes.Shuffle32(wk, 14))
+            wk = lanes.Add32(w1, lanes.Load(k, 16))
+            cd = lanes.Sha256Rounds(cd, ab, wk)
+            ab = lanes.Sha256Rounds(ab, cd, lanes.Shuffle32(wk, 14))
+            wk = lanes.Add32(w2, lanes.Load(k, 32))
+            cd = lanes.Sha256Rounds(cd, ab, wk)
+            ab = lanes.Sha256Rounds(ab, cd, lanes.Shuffle32(wk, 14))
+            wk = lanes.Add32(w3, lanes.Load(k, 48))
+            cd = lanes.Sha256Rounds(cd, ab, wk)
+            ab = lanes.Sha256Rounds(ab, cd, lanes.Shuffle32(wk, 14))
+            mut t := 64 as i64
+            until t < 256:
+                w0 = lanes.Sha256Far(lanes.Add32(lanes.Sha256Near(w0, w1), lanes.Align8(w3, w2, 4)), w3)
+                wk = lanes.Add32(w0, lanes.Load(k, t))
+                cd = lanes.Sha256Rounds(cd, ab, wk)
+                ab = lanes.Sha256Rounds(ab, cd, lanes.Shuffle32(wk, 14))
+                w1 = lanes.Sha256Far(lanes.Add32(lanes.Sha256Near(w1, w2), lanes.Align8(w0, w3, 4)), w0)
+                wk = lanes.Add32(w1, lanes.Load(k, t + 16))
+                cd = lanes.Sha256Rounds(cd, ab, wk)
+                ab = lanes.Sha256Rounds(ab, cd, lanes.Shuffle32(wk, 14))
+                w2 = lanes.Sha256Far(lanes.Add32(lanes.Sha256Near(w2, w3), lanes.Align8(w1, w0, 4)), w1)
+                wk = lanes.Add32(w2, lanes.Load(k, t + 32))
+                cd = lanes.Sha256Rounds(cd, ab, wk)
+                ab = lanes.Sha256Rounds(ab, cd, lanes.Shuffle32(wk, 14))
+                w3 = lanes.Sha256Far(lanes.Add32(lanes.Sha256Near(w3, w0), lanes.Align8(w2, w1, 4)), w2)
+                wk = lanes.Add32(w3, lanes.Load(k, t + 48))
+                cd = lanes.Sha256Rounds(cd, ab, wk)
+                ab = lanes.Sha256Rounds(ab, cd, lanes.Shuffle32(wk, 14))
+                t += 64
+            end
+            ab = lanes.Add32(ab, ab0)
+            cd = lanes.Add32(cd, cd0)
+            at += 64
+        end
+        u := lanes.Shuffle32(ab, 0x1B)
+        v := lanes.Shuffle32(cd, 0xB1)
+        lanes.Store(h, 0, lanes.ZipLow64(u, lanes.Shuffle32(v, 0xEE)))
+        lanes.Store(h, 16, lanes.Align8(v, u, 8))
+    end
+end
+
 func _sha256_blocks(h: u32*, src: u8*, from: int, count: int):
+    if SALAM_ARCH_X64:
+        if lanes.Lowered() and lanes.HasSha():
+            _sha256_lanes(h as void*, src as void*, from, count)
+            ret
+        end
+    end
     mut w: u32[16]
     repeat count in k:
         repeat 16 in t: w[t] = _sha2_word(src, from + k * 64 + t * 4) end

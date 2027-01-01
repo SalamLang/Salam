@@ -633,6 +633,42 @@ server.listen(0, "127.0.0.1", async () => {
     if (wantWasm)
       await prefs.waitForSelector("#run:not([disabled])", { timeout: 120000 });
     await prefs.waitForSelector("#settings-btn[aria-expanded]");
+    const tools = await prefs.$$eval(
+      "#theme, #autorun, #settings-btn",
+      (list) =>
+        list.map((e) => ({
+          id: e.id,
+          width: Math.round(e.getBoundingClientRect().width),
+          label: e.querySelector(".tool-lbl").getBoundingClientRect().width,
+          title: e.title,
+          name: e.getAttribute("aria-label") || e.textContent.trim(),
+        })),
+    );
+    check(
+      lang + ": the toolbar buttons are icons with a name and a tooltip",
+      tools.length === 3 &&
+        tools.every((t) => t.width <= 40 && t.label <= 1 && t.title && t.name),
+      JSON.stringify(tools),
+    );
+    const offTitle = await prefs.getAttribute("#autorun", "title");
+    await prefs.click("#autorun");
+    const onTitle = await prefs.getAttribute("#autorun", "title");
+    await prefs.click("#autorun");
+    check(
+      lang + ": the auto-run tooltip tells if it is on",
+      offTitle !== onTitle &&
+        offTitle === (await prefs.getAttribute("#autorun", "title")),
+      offTitle + " / " + onTitle,
+    );
+    await prefs.setViewportSize({ width: 700, height: 800 });
+    check(
+      lang + ": the menu on small screens keeps the labels",
+      await prefs.$$eval(".controls .tool-lbl", (list) =>
+        list.every((e) => e.getBoundingClientRect().width > 20),
+      ),
+      "",
+    );
+    await prefs.setViewportSize({ width: 1280, height: 800 });
     check(
       lang + ": recent runs are hidden by default",
       await prefs.isHidden("#runsbox"),

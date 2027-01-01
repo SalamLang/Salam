@@ -82,7 +82,11 @@ one element onto another.
 ## `gui.ui` in a web build
 
 A web build has no native engine: the browser holds the elements and the web
-runtime renders the page. These calls work there against the DOM:
+runtime renders the page. A production page leaves the engine out of its script
+(`compiler/driver/driver_js_web.salam`), unless it can open one itself, like with
+`ui.RenderPage`. So a function with a browser half must test `_web_live()` or
+`_web_native_only()` at the top level of its body, and return or use `else`.
+These calls work there against the DOM:
 
 - `ById`, `ByKey` and the element methods `Exists`, `Tag`, `Text`, `SetText`,
   `Value`, `SetValue`, `Checked`, `SetChecked`, `Focus`, `ScrollIntoView`,

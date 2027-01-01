@@ -9,6 +9,8 @@ static int audio_cap_on;
 static int audio_play_on;
 static int audio_voice_in;
 static int audio_voice_out;
+/* Short sounds of a game: they play together with the music of other apps. */
+static int audio_quick;
 static int audio_cap_rate;
 static int audio_cap_ch;
 static int audio_play_rate;
@@ -88,7 +90,7 @@ static BOOL audio_session_setup(void)
                     options:opts
                       error:&err];
     } else {
-        ok = [s setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault options:0 error:&err];
+        ok = [s setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault options:(audio_quick ? AVAudioSessionCategoryOptionMixWithOthers : 0) error:&err];
     }
     if (!ok) {
         return NO;
@@ -354,7 +356,8 @@ static int audio_os_play_start(int rate, int channels, int voice)
         audio_play_on = 1;
         audio_play_rate = rate;
         audio_play_ch = channels;
-        audio_voice_out = voice;
+        audio_voice_out = voice == 1;
+        audio_quick = voice == 2;
         ok = audio_rebuild();
         if (!ok) {
             audio_play_on = 0;

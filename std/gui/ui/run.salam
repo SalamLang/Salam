@@ -23,6 +23,7 @@ import gui.reactive
 import gui.window
 
 func _free_engine():
+    _press_forget()
     if not _e.ready:
         ret
     end
@@ -173,6 +174,7 @@ end
 func _frame_update():
     reactive.SetTime(_e.has_win ? window.Clock() : _now())
     _touch_tick()
+    _fr_tick()
     _sb_tick()
     _later_tick()
     _toast_tick()
@@ -307,16 +309,20 @@ end
 
 func _handle(ev: window.Event):
     _pen_note(ev)
+    _ptr = ev.pointer
     if ev.pointer_kind == window.PointerKind.Touch and not _e.touch:
         _e.touch = true
         _env_push()
     end
     switch ev.kind:
         window.EventKind.Pause:
+            _raw_cancel_all()
+            _fr_pause(true)
             _pause_hook()
             ret
         end
         window.EventKind.Resume:
+            _fr_pause(false)
             _set_reduced(window.ReducedMotion())
             _resume_hook()
             _wv_forget()
@@ -408,6 +414,10 @@ func _handle(ev: window.Event):
         end
         window.EventKind.PointerLeave:
             if ev.pointer_kind == window.PointerKind.Pen:
+                if _pen_held:
+                    _pen_held = false
+                    _press_cancel(ev.x, ev.y)
+                end
                 _pen_gone()
             end
             if _e.hover >= 0:
@@ -420,10 +430,12 @@ func _handle(ev: window.Event):
             break
         end
         window.EventKind.PointerDown:
+            _pen_held = ev.pointer_kind == window.PointerKind.Pen
             _pointer_down(ev.x, ev.y, _button_of(ev.button), ev.clicks, ev.modifiers)
             break
         end
         window.EventKind.PointerUp:
+            _pen_held = false
             _pointer_up(ev.x, ev.y, _button_of(ev.button), ev.clicks, ev.modifiers)
             break
         end
@@ -502,6 +514,7 @@ func _step(timeout: int): bool:
     if ev.kind == window.EventKind.None and timeout != 0:
         ev = window.Wait(timeout)
     end
+    began := window.PreciseClock()
     until ev.kind != window.EventKind.None or first:
         first = false
         if ev.kind != window.EventKind.None:
@@ -519,6 +532,7 @@ func _step(timeout: int): bool:
     if device.WatchReady():
         _device_changed()
     end
+    _ := _post_run()
     _fp_poll()
     _dd_sync()
     _sf_settle()
@@ -535,7 +549,7 @@ func _step(timeout: int): bool:
     if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         _spi_pump(changed)
     end
-    _paint_frame()
+    _fr_note(began, _paint_frame())
     ret true
 end
 
@@ -543,11 +557,10 @@ func _frames_wanted(): bool:
     if _e.anims.Len() > 0 or _play_pending() or reactive.AnimationsRunning():
         ret true
     end
-    if _tid >= 0 or _tfling:
+    if _tid >= 0 or _tfling or _fr_wanted():
         ret true
     end
-    if (_sb_level > 0 and _sb_wait() == 0) or _later_wait() == 0 or
-        _toast_wait() == 0:
+    if (_sb_level > 0 and _sb_wait() == 0) or _later_wait() == 0 or _toast_wait() == 0:
         ret true
     end
     ret _e.dirty_view or _e.dirty_style or _e.dirty_layout or _e.dirty_dom or _e.dirty_place

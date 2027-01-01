@@ -1,0 +1,220 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import collections
+import conv
+import filepath
+import fmt
+import io
+import math
+import os
+import sort
+import str
+
+struct Side:
+    pub time: f64 = 0.0
+    pub median: f64 = 0.0
+    pub peak: f64 = 0.0
+    pub size: f64 = 0.0
+end
+
+struct Tally:
+    pub wins: int = 0
+    pub ties: int = 0
+    pub losses: int = 0
+    pub logs: f64 = 0.0
+end
+
+struct Setup:
+    pub root: str = ""
+    pub work: str = ""
+    pub salam: str = ""
+    pub std_dir: str = ""
+    pub blood: str = ""
+    pub blood_benches: str = ""
+    pub blood_cpu: str = ""
+    pub salam_cpu: str = ""
+    pub cpu: str = "0"
+    pub runs: int = 21
+    pub margin: f64 = 0.03
+end
+
+func env_or(name: str, def: str): str:
+    v := os.Env(name)
+    if v != "": ret v end
+    ret def
+end
+
+func shell(cmd: str): os.CmdResult: ret os.RunCapture("sh -c '${{ cmd }}' 2>&1") end
+
+func build_salam(cfg &: Setup, src: str, out: str): bool:
+    r := shell(
+        "SALAM_STD=${{ cfg.std_dir }} ${{ cfg.salam }} build --release ${{ cfg.salam_cpu }} --log-level=error ${{ src }} --output=${{ out }}"
+    )
+    if r.code != 0: io.EPrintln(r.out) end
+    ret r.code == 0
+end
+
+func build_blood(cfg &: Setup, dir: str, pkg: str, out: str, lto: str): bool:
+    r := shell(
+        "cd ${{ dir }} && BLOOD_CACHE_DIR=${{ cfg.work }}/cache ${{ cfg.blood_cpu }} ${{ cfg.blood }} build ${{ pkg }}.main --release --lto ${{ lto }} -o ${{ out }}"
+    )
+    if r.code != 0: io.EPrintln(r.out) end
+    ret r.code == 0
+end
+
+func stripped(bin: str): f64:
+    copy := bin.Concat(".stripped")
+    shell("strip -o ${{ copy }} ${{ bin }}")
+    ret os.FileSize(copy) as f64
+end
+
+func same_output(a: str, b: str): bool:
+    ret shell(
+        "${{ a }} > ${{ a }}.txt; ${{ b }} > ${{ b }}.txt; cmp -s ${{ a }}.txt ${{ b }}.txt"
+    ).code == 0
+end
+
+func side_of(line: str): Side:
+    cells := line.Split("\t")
+    if cells.Len() != 7: ret Side {} end
+    ret Side {
+        time = conv.ParseFloatOr(cells.Get(1), 0.0),
+        median = conv.ParseFloatOr(cells.Get(2), 0.0),
+        peak = conv.ParseFloatOr(cells.Get(5), 0.0)
+    }
+end
+
+func verdict(t &: Tally, ours: f64, theirs: f64, margin: f64): str:
+    ratio := ours / theirs
+    t.logs += math.Log(ratio)
+    if ratio < 1.0 - margin:
+        t.wins++
+        ret "win"
+    end
+    if ratio > 1.0 + margin:
+        t.losses++
+        ret "loss"
+    end
+    t.ties++
+    ret "tie"
+end
+
+func summary(name: str, t &: Tally):
+    n := t.wins + t.ties + t.losses
+    if n == 0: ret end
+    println "${{ name }}: ${{ t.wins }} wins, ${{ t.ties }} ties, ${{ t.losses }} losses, geometric mean Salam/Blood ${{ fmt.FloatPrec(math.Exp(t.logs / n as f64), 3) }}"
+end
+
+func compare(cfg &: Setup, set: str, name: str, time_t &: Tally, peak_t &: Tally, size_t &: Tally):
+    src := "${{ cfg.root }}/${{ set }}/${{ name }}"
+    dir := "${{ cfg.work }}/${{ set }}/${{ name }}"
+    os.MkdirAll(dir)
+    mut pkg := "prog"
+    if set == "clbg":
+        pkg = str.Replace(name, "-", "_")
+        shell(
+            "cp ${{ cfg.blood_benches }}/${{ name }}/main.blood ${{ cfg.blood_benches }}/${{ name }}/package.blood ${{ dir }}/"
+        )
+    else:
+        shell("cp ${{ src }}/prog.blood ${{ dir }}/")
+        io.WriteFile(
+            filepath.Join(dir, "package.blood"),
+            "Package {\n    name: \"prog\"\n    src: \".\"\n    entry: \"prog.main\"\n    deps: []\n}\n"
+        )
+    end
+    ours := filepath.Join(dir, "salam")
+    plain := filepath.Join(dir, "blood")
+    thin := filepath.Join(dir, "blood_thin")
+    if not build_salam(
+        cfg, filepath.Join(src, "prog.salam"), ours
+    ) or not build_blood(
+        cfg, dir, pkg, plain, "off"
+    ) or not build_blood(cfg, dir, pkg, thin, "thin"):
+        println "| ${{ name }} | build failed |"
+        ret
+    end
+    if not same_output(ours, plain) or not same_output(ours, thin):
+        println "| ${{ name }} | output differs |"
+        ret
+    end
+    r := shell(
+        "${{ cfg.work }}/measure ${{ cfg.cpu }} ${{ cfg.runs }} ${{ ours }} ${{ plain }} ${{ thin }}"
+    )
+    lines := r.out.Split("\n")
+    if r.code != 0 or lines.Len() < 4:
+        println "| ${{ name }} | run failed |"
+        ret
+    end
+    mut a := side_of(lines.Get(1))
+    mut b := side_of(lines.Get(2))
+    c := side_of(lines.Get(3))
+    a.size = stripped(ours)
+    b.size = math.Min(stripped(plain), stripped(thin))
+    b.peak = math.Min(b.peak, c.peak)
+    if c.time < b.time:
+        b.time = c.time
+        b.median = c.median
+    end
+    mut row := "| ${{ name }} | ${{ fmt.FloatPrec(a.time, 2) }} | ${{ fmt.FloatPrec(b.time, 2) }} | ${{ verdict(time_t, a.time, b.time, cfg.margin) }}"
+    row += " | ${{ fmt.FloatPrec(a.median, 2) }} | ${{ fmt.FloatPrec(b.median, 2) }}"
+    row += " | ${{ fmt.FloatPrec(a.peak, 0) }} | ${{ fmt.FloatPrec(b.peak, 0) }} | ${{ verdict(peak_t, a.peak, b.peak, cfg.margin) }}"
+    row += " | ${{ fmt.FloatPrec(a.size / 1024.0, 1) }} | ${{ fmt.FloatPrec(b.size / 1024.0, 1) }} | ${{ verdict(size_t, a.size, b.size, cfg.margin) }} |"
+    println row
+end
+
+func main:
+    mut cfg := Setup {}
+    cfg.root = env_or("BENCH_ROOT", if os.IsDir("programs"): os.Cwd() else: filepath.Join(os.Cwd(), "benchmark") end)
+    repo := filepath.Dir(cfg.root)
+    cfg.work = env_or("BENCH_WORK", "/tmp/salam_versus_work")
+    cfg.salam = env_or("SALAM_BIN", filepath.Join(repo, "salam"))
+    cfg.std_dir = env_or("SALAM_STD", filepath.Join(repo, "std"))
+    cfg.blood = os.Env("BLOOD_BIN")
+    cfg.blood_benches = os.Env("BLOOD_BENCHES")
+    cfg.cpu = env_or("BENCH_CPU", "0")
+    cfg.runs = conv.AtoiOr(env_or("BENCH_RUNS", "21"), 21)
+    if cfg.blood == "":
+        io.EPrintln("versus: set BLOOD_BIN to the blood compiler")
+        ret 2
+    end
+    if os.Env("BENCH_V3") != "": cfg.salam_cpu = "--cpu=x86-64-v3" else:
+        cfg.blood_cpu = "BLOOD_CPU=generic"
+    end
+    os.MkdirAll(cfg.work)
+    if not build_salam(
+        cfg,
+        filepath.Join(cfg.root, "versus/measure/measure.salam"),
+        filepath.Join(cfg.work, "measure")
+    ): ret 1 end
+    only := os.Args()
+    mut time_t := Tally {}
+    mut peak_t := Tally {}
+    mut size_t := Tally {}
+    println "| Program | Salam min ms | Blood min ms | Time | Salam median | Blood median | Salam peak KB | Blood peak KB | Memory | Salam size KB | Blood size KB | Size |"
+    println "|---|---|---|---|---|---|---|---|---|---|---|---|"
+    each set in ["programs", "clbg"]:
+        if set == "clbg" and cfg.blood_benches == "": continue end
+        names := os.ListDirs(filepath.Join(cfg.root, set))
+        sort.SortBy(names, (a: str, b: str): ret str.Compare(a, b) < 0 end)
+        each name in names:
+            if only.Len() > 1 and not collections.Contains(only, name): continue end
+            compare(cfg, set, name, time_t, peak_t, size_t)
+        end
+    end
+    println ""
+    summary("Runtime", time_t)
+    summary("Peak memory", peak_t)
+    summary("Binary size", size_t)
+    ret 0
+end

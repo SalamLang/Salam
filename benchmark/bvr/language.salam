@@ -1,0 +1,247 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package language
+
+import mem
+
+include "common.salam"
+
+const RING := 256
+
+enum Result<T, E>:
+    Ok(value: T)
+    Err(error: E)
+end
+
+enum Fault: DivZero, Overflow, OutOfRange end
+
+struct EvalError:
+    pub fault: Fault = Fault.DivZero
+    pub code: u32 = 0
+    pub val: u64 = 0
+end
+
+interface Scorer:
+    func Score(acc: u64, x: u64): u64
+end
+
+struct MixScorer:
+    bias: u64 = 0x9e3779b97f4a7c15
+    pub func Score(acc: u64, x: u64): u64: ret score_mix(acc, x, this.bias) end
+end
+
+struct AltScorer:
+    bias: u64 = 0xbf58476d1ce4e5b9
+    pub func Score(acc: u64, x: u64): u64:
+        ret score_mix(acc, x, this.bias) ^ 0x123456789abcdef0
+    end
+end
+
+struct Cell:
+    pub a: u64 = 0
+    pub b: u64 = 0
+    pub c: u64 = 0
+    pub d: u64 = 0
+end
+
+struct Slot:
+    pub nums: Vector<u64> = Vector {} as Vector<u64>
+    pub label: Vector<u8> = Vector {} as Vector<u8>
+    pub left: Vector<u64> = Vector {} as Vector<u64>
+    pub right: Vector<u64> = Vector {} as Vector<u64>
+end
+
+func score_mix(acc: u64, x: u64, bias: u64): u64:
+    t := (acc ^ (x * bias)) + 0x517cc1b727220a95
+    ret (t ^ (t >> 27)) * 0x94d049bb133111eb
+end
+
+func score_loop<S: Scorer>(scorer: S, n: u64, seed: u64): u64:
+    mut acc := seed
+    repeat n in i: acc = scorer.Score(acc, i + (acc >> 33)) end
+    ret acc
+end
+
+func filter_map_fold<T, U, A>(
+    xs: Vector<T>, init: A, keep: func (T) bool, change: func (T) U, join: func (A, U) A
+): A:
+    mut acc := init
+    repeat xs.Len() in i:
+        x := xs.Get(i)
+        if keep(x): acc = join(acc, change(x)) end
+    end
+    ret acc
+end
+
+func step(depth: u32, x: u64, trigger: bool, tag: u32): Result<u64, EvalError>:
+    if depth == 0:
+        if not trigger:
+            ret Result.Ok((x ^ 0x9e3779b97f4a7c15) * 0xbf58476d1ce4e5b9)
+        end
+        if tag % 3 == 0: ret Result.Err(EvalError { fault = Fault.DivZero, code = tag }) end
+        if tag % 3 == 1: ret Result.Err(EvalError { fault = Fault.Overflow, code = tag + 1 }) end
+        ret Result.Err(EvalError { fault = Fault.OutOfRange, val = x })
+    end
+    d := depth as u64
+    pre := (x + d * 0x517cc1b7) ^ (x >> 13)
+    inner := step(depth - 1, pre, trigger, tag)?
+    ret Result.Ok((inner ^ pre) + d * 0x100000001b3)
+end
+
+func error_code(e: EvalError): u64:
+    ret match e.fault:
+        Fault.DivZero: e.code as u64 ^ 0x1111 end
+        Fault.Overflow: e.code as u64 ^ 0x2222 end
+        Fault.OutOfRange: e.val ^ 0x3333 end
+    end
+end
+
+func settle(r: Result<u64, EvalError>): u64:
+    ret match r:
+        Ok(v): v end
+        Err(e): error_code(e) end
+    end
+end
+
+func pair(a: u64, b: u64): Vector<u64>:
+    mut out := Vector {} as Vector<u64>
+    out.Reserve(2)
+    out.Push(a)
+    out.Push(b)
+    ret out
+end
+
+func new_slot(at: int): Slot:
+    h := common.Mix(at as u64 + 0x243f6a8885a308d3)
+    bucket := h & 3
+    spread := h >> 2
+    size := (bucket < 2 ? 4 + spread % 29 : bucket == 2 ? 33 + spread % 96 : 129 +
+        spread % 128) as int
+    mut nums := Vector {} as Vector<u64>
+    nums.Reserve(size)
+    repeat size in k: nums.Push(h ^ ((k as u64) * 0x9e3779b9)) end
+    length := (8 + (h >> 12) % 57) as int
+    mut label := Vector {} as Vector<u8>
+    label.Reserve(length)
+    repeat length in j: label.Push((97 + ((h + j as u64) & 15)) as u8) end
+    ret Slot {
+        nums = nums,
+        label = label,
+        left = pair(h, h ^ at as u64),
+        right = pair(h + 1, at as u64)
+    }
+end
+
+func free_slot(s &: Slot):
+    s.nums.Free()
+    s.label.Free()
+    s.left.Free()
+    s.right.Free()
+end
+
+func digest(s: Slot): u64:
+    n := s.nums.Len()
+    size := s.label.Len()
+    nums := s.nums.Get(0) ^ s.nums.Get(n / 2) ^ s.nums.Get(n - 1) ^ n as u64
+    text := size as u64 ^ (s.label.Get(0) as u64 << 8) ^ (s.label.Get(size - 1) as u64 << 16)
+    ret nums + text + (s.left.Get(0) ^ s.left.Get(1) ^ s.right.Get(0) ^ s.right.Get(1))
+end
+
+pub func GenInputs(n: int): Vector<u64>:
+    mut out := Vector {} as Vector<u64>
+    out.Reserve(n)
+    repeat n in i: out.Push(common.Mix(i as u64 + 0x517cc1b7)) end
+    ret out
+end
+
+pub noinline func ClosureChain(xs: Vector<u64>): u64:
+    limit := common.Opaque(16384)
+    factor := common.Opaque(0x9e3779b97f4a7c15)
+    salt := common.Opaque(0xbf58476d1ce4e5b9)
+    ret filter_map_fold(
+        xs,
+        0xcbf29ce484222325 as u64,
+        (x: u64): ret (x & 0xffff) >= limit end,
+        (x: u64): ret (x * factor) ^ salt end,
+        (acc: u64, x: u64): ret (acc ^ x) * 0x100000001b3 end
+    )
+end
+
+pub noinline func FailsPropagate(n: int): u64:
+    depth := common.Opaque(8) as u32
+    mut acc := 0xcbf29ce484222325 as u64
+    repeat n in i:
+        x := (i as u64) * 0x9e3779b97f4a7c15 + 17
+        acc = common.Fold(acc, settle(step(depth, x, i % 50 == 0, i as u32)))
+    end
+    ret acc
+end
+
+pub noinline func ServiceDispatch(n: int): u64:
+    count := common.Opaque(n as u64)
+    seed := common.Opaque(0xcbf29ce484222325)
+    if common.Opaque(0) == 0: ret score_loop(MixScorer {}, count, seed) end
+    ret score_loop(AltScorer {}, count, seed)
+end
+
+pub noinline func ArenaAlloc(n: int): u64:
+    mut arena := mem.NewArena((n as u64) * size(Cell))
+    defer mem.ArenaFree(arena)
+    cells := arena.buf as Cell*
+    mut count := 0
+    repeat n in i:
+        cell := mem.ArenaAlloc(arena, size(Cell)) as Cell*
+        if cell == null: break end
+        at := i as u64
+        cell[0] = Cell {
+            a = at,
+            b = common.Mix(at),
+            c = at + 1,
+            d = common.Mix(at + 1)
+        }
+        count++
+    end
+    mut h := common.Fold((count - 1) as u64, count as u64)
+    repeat count in j:
+        cell := cells[j]
+        h = common.Absorb(
+            common.Absorb(common.Absorb(common.Absorb(h, cell.a), cell.b), cell.c), cell.d
+        )
+    end
+    ret h
+end
+
+pub noinline func AllocChurn(steps: int): u64:
+    mut ring := Vector {} as Vector<Slot>
+    ring.Reserve(RING)
+    repeat RING in i: ring.Push(new_slot(i)) end
+    mut acc := 0xcbf29ce484222325 as u64
+    mut i := RING
+    until i < steps + RING:
+        at := i & (RING - 1)
+        acc = common.Fold(acc, digest(ring.Get(at)))
+        next := new_slot(i)
+        mut old := ring.Get(at)
+        free_slot(old)
+        ring.Set(at, next)
+        i++
+    end
+    repeat RING in j:
+        mut slot := ring.Get(j)
+        acc = common.Fold(acc, digest(slot))
+        free_slot(slot)
+    end
+    ring.Free()
+    ret acc
+end

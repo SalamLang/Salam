@@ -630,6 +630,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `excel`: `Sheet.Find` gives the cells row by row. The order used to follow the hash map inside the sheet and could change from one release to the next.
 - Web pages with an `each` followed by a variable of the same scope no longer stop with "Identifier 'i' has already been declared", which left every button dead. It took a file that uses all of `i`, `j`, `k`, `t` and `u`. Pages that draw off screen with `ui.RenderPage` were hit by it too.
 - `encoding.xml` no longer measures the whole document for every piece of text it reads, so parsing grows with the size of the document and not with its square: 600 KB of XML went from about 10 s to 0.1 s.
 - `--ownership=strict` also checks the first value of a global: `mut g_buf := mem.Allocate(16 as u64) as int*` is E490, like the same code in a function. `null as int*` stays allowed there. Names that start with `salamWs`, `__salam_ws_` or `__salam_ro_` are E426 in source files in strict mode, because the ownership checks trust them as code the compiler wrote for pages.

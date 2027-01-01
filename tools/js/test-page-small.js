@@ -41,6 +41,7 @@ async function play(browser, file) {
   page.on("pageerror", (e) => errors.push(e.message));
   page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
   await page.goto("file://" + path.resolve(file));
+  await page.mouse.move(700, 590);
   const look = () =>
     page.evaluate(() => {
       const paint = (e) => {

@@ -18,7 +18,9 @@ import net.router
 import net.tcp
 import encoding.json
 import encoding.value
+import compress
 import crypto
+import net.mime
 import sync
 import time
 import str
@@ -28,11 +30,13 @@ include aistore "store.salam"
 include aiweb "web.salam"
 include aiengine "engine.salam"
 include ailive "live.salam"
+include aispeech "speech.salam"
 include aiturn "turn.salam"
 include aibilling "billing.salam"
 include ailangfuse "langfuse.salam"
 include aipolicy "policy.salam"
 include aitoolcall "toolcall.salam"
+include aifiles "files.salam"
 
 const MODEL := "salam"
 const MAX_PROMPT := 1048576
@@ -45,8 +49,15 @@ const STEP_MS := 900
 const WRITE_MS := 30000
 const WRITE_TRIES := 4
 const WRITE_PAUSE_MS := 50
+const AUDIO_ENVELOPE := 65536
+const AUDIO_FIELD_MAX := 32
 const DROPPED := "[Earlier messages were left out because the conversation is too long.]"
 const TOOL_NS := "salam_"
+const MAX_IMAGES := 20
+const LEFT_FOR_SIZE := "[an earlier image was left out for size]"
+const LEFT_UNUSABLE := "[an earlier image was left out because it cannot be used]"
+const LEFT_PART := "[an earlier attachment was left out because it cannot be used]"
+const IMAGE_URL_HINT := "Send images as base64 data URLs (data:image/png;base64,...). Remote image URLs are not fetched."
 
 mut ANSWER_LIMIT := 3600 as i64
 mut START_LIMIT := 180 as i64
@@ -63,6 +74,16 @@ end
 struct Blocks:
     pub next: int = 0
     pub open: str = ""
+end
+
+struct Media:
+    pub files: Vector<aifiles.Upload> = Vector {}
+    pub total: int = 0
+    pub here: int = 0
+    pub newest: int = 0
+    pub fresh: bool = true
+    pub fresh_files: Vector<int> = Vector {}
+    pub problem: str = ""
 end
 
 func drop_strs(v: Vector<str>):
@@ -255,17 +276,145 @@ func text_field(v: value.Value, key: str): str:
     ret ""
 end
 
-func content_text(v: value.Value): str:
+func refuse(media &: Media, why: str):
+    if media.problem.Len() == 0:
+        media.problem = why
+    end
+end
+
+func unusable(media &: Media, why: str, note: str = LEFT_UNUSABLE): str:
+    if not media.fresh:
+        ret str.Clone(note)
+    end
+    refuse(media, why)
+    ret ""
+end
+
+func newest_turn(messages: value.Value): int:
+    if not value.IsArray(messages):
+        ret 0
+    end
+    mut i := value.ArrayLen(messages) - 1
+    until i >= 0 and text_field(value.ArrayGet(messages, i), "role") == "assistant":
+        i--
+    end
+    until i >= 0 and text_field(value.ArrayGet(messages, i), "role") != "assistant":
+        i--
+    end
+    ret i + 1
+end
+
+func image_suffix(kind: str): str:
+    switch kind:
+        "image/jpeg", "image/jpg":
+            ret ".jpg"
+        end
+        "image/gif":
+            ret ".gif"
+        end
+        "image/webp":
+            ret ".webp"
+        end
+    end
+    ret ".png"
+end
+
+func add_image(kind: str, data: str, media &: Media): str:
+    if media.problem.Len() > 0:
+        ret ""
+    end
+    if not str.StartsWith(kind, "image/"):
+        ret unusable(media, "Only PNG, JPEG, GIF and WebP images are accepted.")
+    end
+    if media.fresh:
+        media.here++
+        if media.here > aifiles.MaxFiles():
+            ret unusable(media, "A message may carry at most " + aifiles.MaxFiles() + " images.")
+        end
+        if media.newest >= MAX_IMAGES:
+            ret unusable(
+                media,
+                "The newest turn may carry at most " + MAX_IMAGES + " images."
+            )
+        end
+    end
+    mut image_ok := false
+    mut pdf_ok := false
+    aiengine.Accepts(image_ok, pdf_ok)
+    name := "image-" + (media.files.Len() + 1) + image_suffix(kind)
+    mut problem := ""
+    mut alone := 0
+    mut added := false
+    if media.fresh:
+        added = aifiles.AddImage(name, data, image_ok, media.total, media.files, problem)
+    else:
+        added = aifiles.AddImage(name, data, image_ok, alone, media.files, problem)
+    end
+    media.fresh_files.Push(media.fresh ? 1 : 0)
+    if not added:
+        ret unusable(media, problem)
+    end
+    if media.fresh:
+        media.newest++
+    end
+    ret "[attached " + name + "]"
+end
+
+func data_url_image(url: str, media &: Media): str:
+    comma := url.Find(",")
+    if not str.StartsWith(url, "data:") or comma < 0:
+        ret unusable(media, IMAGE_URL_HINT)
+    end
+    head := url.Substr(5, comma - 5)
+    semi := head.Find(";")
+    if semi < 0 or not str.EndsWith(head, ";base64"):
+        ret unusable(media, IMAGE_URL_HINT)
+    end
+    data := url.Substr(comma + 1, url.Len() - comma - 1)
+    marker := add_image(str.Lower(head.Substr(0, semi)), data, media)
+    mem.Free(data as void*)
+    ret marker
+end
+
+func content_text(v: value.Value, media &: Media): str:
     if value.IsString(v):
-        ret value.AsString(v)
+        ret str.Clone(value.AsString(v))
     end
     mut parts := Vector {} as Vector<str>
+    media.here = 0
     if value.IsArray(v):
         mut i := 0
         until i < value.ArrayLen(v):
             p := value.ArrayGet(v, i)
-            if text_field(p, "type") == "text":
-                parts.Push(text_field(p, "text"))
+            kind := text_field(p, "type")
+            switch kind:
+                "text":
+                    parts.Push(text_field(p, "text"))
+                    break
+                end
+                "image_url":
+                    link := field(p, "image_url")
+                    url := value.IsString(link) ? value.AsString(link) : text_field(link, "url")
+                    marker := data_url_image(url, media)
+                    if marker.Len() > 0:
+                        parts.Push(marker)
+                    end
+                    break
+                end
+                "thinking", "redacted_thinking", "reasoning", "refusal":
+                    break
+                end
+                else:
+                    left := unusable(
+                        media,
+                        "Unsupported content part type \"" + clip(kind, 60) + "\". Send text or image_url parts.",
+                        LEFT_PART
+                    )
+                    if left.Len() > 0:
+                        parts.Push(left)
+                    end
+                    break
+                end
             end
             i++
         end
@@ -392,17 +541,24 @@ func caller_note(salam: bool): str:
 end
 
 func flatten(
-    messages: value.Value, tools: value.Value, salam: bool, forward: bool, apart &: str
+    messages: value.Value,
+    tools: value.Value,
+    salam: bool,
+    forward: bool,
+    apart &: str,
+    media &: Media
 ): str:
     mut system := Vector {} as Vector<str>
     mut turns := Vector {} as Vector<str>
     mut last_user := ""
     mut count := 0
+    from := newest_turn(messages)
     mut i := 0
     until i < value.ArrayLen(messages):
         m := value.ArrayGet(messages, i)
         role := text_field(m, "role")
-        mut text := guarded(str.Trim(content_text(field(m, "content"))), forward)
+        media.fresh = i >= from or role == "system" or role == "developer"
+        mut text := guarded(str.Trim(content_text(field(m, "content"), media)), forward)
         if role == "assistant":
             asked := call_history(m)
             if asked.Len() > 0:
@@ -446,33 +602,95 @@ func flatten(
     ) + "\n\nReply to the last user message."
 end
 
-func piece_text(p: value.Value): str:
+func block_piece(p: value.Value, media &: Media, out &: Vector<str>):
     kind := text_field(p, "type")
-    if kind == "text":
-        ret text_field(p, "text")
+    source := field(p, "source")
+    from := text_field(source, "type")
+    switch kind:
+        "text":
+            got := text_field(p, "text")
+            if got.Len() > 0:
+                out.Push(str.Clone(got))
+            end
+            break
+        end
+        "image":
+            if from != "base64":
+                left := unusable(media, "Send images as base64 sources. Remote image URLs and file references are not supported.")
+                if left.Len() > 0:
+                    out.Push(left)
+                end
+                break
+            end
+            marker := add_image(
+                str.Lower(text_field(source, "media_type")), text_field(source, "data"), media
+            )
+            if marker.Len() > 0:
+                out.Push(marker)
+            end
+            break
+        end
+        "document":
+            if from == "text":
+                got := text_field(source, "data")
+                if got.Len() > 0:
+                    out.Push(str.Clone(got))
+                end
+            else from == "content":
+                inner := field(source, "content")
+                if value.IsString(inner):
+                    out.Push(str.Clone(value.AsString(inner)))
+                else value.IsArray(inner):
+                    mut i := 0
+                    until i < value.ArrayLen(inner):
+                        block_piece(value.ArrayGet(inner, i), media, out)
+                        i++
+                    end
+                end
+            else:
+                left := unusable(
+                    media,
+                    "Only text documents are supported; PDF, URL and file documents are not.",
+                    LEFT_PART
+                )
+                if left.Len() > 0:
+                    out.Push(left)
+                end
+            end
+            break
+        end
+        "thinking", "redacted_thinking", "tool_reference":
+            break
+        end
+        else:
+            if not str.EndsWith(kind, "_tool_result") and not str.EndsWith(kind, "_tool_use"):
+                left := unusable(
+                    media, "Unsupported content block type \"" + clip(kind, 60) + "\".", LEFT_PART
+                )
+                if left.Len() > 0:
+                    out.Push(left)
+                end
+            end
+            break
+        end
     end
-    if kind == "document" and text_field(field(p, "source"), "type") == "text":
-        ret text_field(field(p, "source"), "data")
-    end
-    ret ""
 end
 
-func block_text(v: value.Value): str:
+func block_text(v: value.Value, media &: Media): str:
     if value.IsString(v):
-        ret value.AsString(v)
+        ret str.Clone(value.AsString(v))
     end
     mut parts := Vector {} as Vector<str>
     if value.IsArray(v):
         mut i := 0
         until i < value.ArrayLen(v):
-            got := piece_text(value.ArrayGet(v, i))
-            if got.Len() > 0:
-                parts.Push(got)
-            end
+            block_piece(value.ArrayGet(v, i), media, parts)
             i++
         end
     end
-    ret str.Join(parts, "\n")
+    out := str.Join(parts, "\n")
+    drop_strs(parts)
+    ret out
 end
 
 func chat_message(role: str, content: str): str:
@@ -482,11 +700,14 @@ func chat_message(role: str, content: str): str:
     ret json.Object(m)
 end
 
-func anth_turn(m: value.Value, names &: HashMap<str, str>, out &: Vector<str>):
+func anth_turn(
+    m: value.Value, names &: HashMap<str, str>, out &: Vector<str>, media &: Media
+):
     role := text_field(m, "role")
     content := field(m, "content")
+    media.here = 0
     if not value.IsArray(content):
-        out.Push(chat_message(role, block_text(content)))
+        out.Push(chat_message(role, block_text(content, media)))
         ret
     end
     mut texts := Vector {} as Vector<str>
@@ -495,12 +716,7 @@ func anth_turn(m: value.Value, names &: HashMap<str, str>, out &: Vector<str>):
     until i < value.ArrayLen(content):
         b := value.ArrayGet(content, i)
         kind := text_field(b, "type")
-        if kind == "text" or kind == "document":
-            got := piece_text(b)
-            if got.Len() > 0:
-                texts.Push(str.Clone(got))
-            end
-        else kind == "tool_use" or kind == "server_tool_use":
+        if kind == "tool_use" or kind == "server_tool_use":
             name := text_field(b, "name")
             names.Put(text_field(b, "id"), name)
             args_json := field(b, "input")
@@ -519,7 +735,7 @@ func anth_turn(m: value.Value, names &: HashMap<str, str>, out &: Vector<str>):
                 texts = Vector {} as Vector<str>
             end
             id := text_field(b, "tool_use_id")
-            mut said := block_text(field(b, "content"))
+            mut said := block_text(field(b, "content"), media)
             is_error := field(b, "is_error")
             if value.IsBool(is_error) and value.AsBool(is_error):
                 said = "[the tool reported an error]\n" + said
@@ -529,6 +745,8 @@ func anth_turn(m: value.Value, names &: HashMap<str, str>, out &: Vector<str>):
             t.Push(json.Member("name", names.Has(id) ? names.Get(id) : "tool"))
             t.Push(json.Member("content", said))
             out.Push(json.Object(t))
+        else:
+            block_piece(b, media, texts)
         end
         i++
     end
@@ -546,18 +764,20 @@ func anth_turn(m: value.Value, names &: HashMap<str, str>, out &: Vector<str>):
     drop_strs(texts)
 end
 
-func anth_chat(req: value.Value): str:
+func anth_chat(req: value.Value, media &: Media): str:
     mut msgs := Vector {} as Vector<str>
-    sys := str.Trim(block_text(field(req, "system")))
+    sys := str.Trim(block_text(field(req, "system"), media))
     if sys.Len() > 0:
         msgs.Push(chat_message("system", sys))
     end
     mut names := HashMap {} as HashMap<str, str>
     messages := field(req, "messages")
     if value.IsArray(messages):
+        from := newest_turn(messages)
         mut i := 0
         until i < value.ArrayLen(messages):
-            anth_turn(value.ArrayGet(messages, i), names, msgs)
+            media.fresh = i >= from
+            anth_turn(value.ArrayGet(messages, i), names, msgs, media)
             i++
         end
     end
@@ -580,6 +800,51 @@ func anth_chat(req: value.Value): str:
         end
     end
     ret `{"messages": ` + json.Array(msgs) + `, "tools": ` + json.Array(tools) + "}"
+end
+
+func fit_images(media: Media, raw: str, apart &: str): str:
+    mut count := media.newest
+    mut bytes := media.total
+    mut full := false
+    mut out := str.Clone(raw)
+    mut i := media.files.Len() - 1
+    until i >= 0:
+        u := media.files.Get(i)
+        if media.fresh_files.Get(i) == 0 and u.kind == "image":
+            full = full or count >= MAX_IMAGES or bytes + u.size > aifiles.MaxTotal()
+            if full:
+                marker := "[attached " + u.name + "]"
+                if out.Find(marker) >= 0:
+                    next := str.Replace(out, marker, LEFT_FOR_SIZE)
+                    mem.Free(out as void*)
+                    out = next
+                end
+                if apart.Find(marker) >= 0:
+                    apart = str.Replace(apart, marker, LEFT_FOR_SIZE)
+                end
+                mem.Free(marker as void*)
+            else:
+                count++
+                bytes += u.size
+            end
+        end
+        i--
+    end
+    ret out
+end
+
+func image_parts(media: Media, prompt: str, apart: str): str:
+    mut kept := Vector {} as Vector<aifiles.Upload>
+    each u in media.files:
+        marker := "[attached " + u.name + "]"
+        if prompt.Find(marker) >= 0 or apart.Find(marker) >= 0:
+            kept.Push(u)
+        end
+        mem.Free(marker as void*)
+    end
+    parts := aifiles.Parts(kept)
+    kept.Free()
+    ret parts
 end
 
 func key_owner(raw: str, uid &: str, kid &: str, kname &: str, policy &: KeyPolicy): bool:
@@ -825,18 +1090,25 @@ func count_tokens(c: tcp.Conn, h: HashMap<str, str>, body: str):
         ret
     end
     mut req := try json.Decode(body) catch value.ValueNull()
+    defer aifiles.FreeJson(req)
     if not value.IsObject(req) or not value.IsArray(field(req, "messages")):
-        value.ValueFree(req)
         fail(c, true, "400 Bad Request", "", "", "messages: Field required")
         ret
     end
-    mut conv := try json.Decode(anth_chat(req)) catch value.ValueNull()
+    mut media := Media {}
+    defer aifiles.Drop(media.files)
+    converted := anth_chat(req, media)
+    mut conv := try json.Decode(converted) catch value.ValueNull()
+    mem.Free(converted as void*)
+    defer aifiles.FreeJson(conv)
     mut apart := ""
     prompt := flatten(
-        field(conv, "messages"), field(conv, "tools"), policy.salam, policy.forward, apart
+        field(conv, "messages"), field(conv, "tools"), policy.salam, policy.forward, apart, media
     )
-    value.ValueFree(conv)
-    value.ValueFree(req)
+    if media.problem.Len() > 0:
+        fail(c, true, "400 Bad Request", "", "", media.problem)
+        ret
+    end
     chars := prompt.Len() + apart.Len()
     respond(c, "200 OK", "{" + json.MemberInt("input_tokens", approx_tokens(chars)) + "}")
 end
@@ -1316,7 +1588,8 @@ func answer(
     policy: KeyPolicy,
     anth: bool
 ):
-    req := try json.Decode(body) catch value.ValueNull()
+    mut req := try json.Decode(body) catch value.ValueNull()
+    defer aifiles.FreeJson(req)
     if not value.IsObject(req):
         fail(
             c,
@@ -1341,16 +1614,27 @@ func answer(
         ret
     end
     mut tools := field(req, "tools")
+    mut media := Media {}
+    defer aifiles.Drop(media.files)
     mut conv := value.ValueNull()
+    defer aifiles.FreeJson(conv)
     if anth:
-        conv = try json.Decode(anth_chat(req)) catch value.ValueNull()
+        converted := anth_chat(req, media)
+        conv = try json.Decode(converted) catch value.ValueNull()
+        mem.Free(converted as void*)
         messages = field(conv, "messages")
         tools = field(conv, "tools")
     end
     mut apart := ""
-    prompt := flatten(messages, tools, policy.salam, policy.forward, apart)
+    raw := flatten(messages, tools, policy.salam, policy.forward, apart, media)
+    prompt := fit_images(media, raw, apart)
+    mem.Free(raw as void*)
     defer mem.Free(prompt as void*)
     chars := prompt.Len() + apart.Len()
+    if media.problem.Len() > 0:
+        fail(c, anth, "400 Bad Request", "invalid_request_error", "invalid_content", media.problem)
+        ret
+    end
     if str.Trim(prompt).Len() == 0:
         fail(
             c,
@@ -1431,10 +1715,16 @@ func answer(
     end
     mut accepted := false
     if sid.Len() > 0:
+        parts := image_parts(media, prompt, apart)
         if policy.forward:
-            accepted = aiengine.SendForward(sid, prompt, apart)
+            accepted = aiengine.SendForward(sid, prompt, apart, parts)
         else:
-            accepted = aiengine.SendWith(sid, prompt, "", not policy.salam, system, policy.tools)
+            accepted = aiengine.SendWith(
+                sid, prompt, parts, not policy.salam, system, policy.tools
+            )
+        end
+        if parts.Len() > 0:
+            mem.Free(parts as void*)
         end
     end
     if not accepted:
@@ -1613,7 +1903,6 @@ func answer(
         project,
         policy.forward ? "forward" : (policy.salam ? "salam-policy" : "general-policy")
     )
-    value.ValueFree(conv)
     if stream:
         if opened and anth:
             anth_end(c, stop, final.Len())
@@ -1694,6 +1983,162 @@ func answer(
         ret
     end
     respond(c, "200 OK", json.Object(m))
+end
+
+func audio_cors(ctx: i64):
+    each line in str.Split(cors(), "\r\n"):
+        colon := line.Find(": ")
+        if colon > 0:
+            http.SetHeader(ctx, line.Substr(0, colon), line.Substr(colon + 2, line.Len() - colon - 2))
+        end
+    end
+    http.SetHeader(ctx, "Cache-Control", "no-store")
+    http.SetHeader(ctx, "X-Content-Type-Options", "nosniff")
+end
+
+func audio_preflight(ctx: i64):
+    audio_cors(ctx)
+    http.SetStatus(ctx, 204)
+    http.Text(ctx, "")
+end
+
+func audio_error(ctx: i64, status: int, kind: str, code: str, message: str):
+    mut e := Vector {} as Vector<str>
+    e.Push(json.Member("message", message))
+    e.Push(json.Member("type", kind))
+    e.Push(json.Member("code", code))
+    audio_cors(ctx)
+    http.SetStatus(ctx, status)
+    http.Json(ctx, `{"error": ` + json.Object(e) + "}")
+end
+
+func audio_outcome(ctx: i64, kind: str):
+    switch kind:
+        "language":
+            audio_error(ctx, 400, "invalid_request_error", "unsupported_language", "This language is not supported. Send fa or en.")
+            break
+        end
+        "bad_audio":
+            audio_error(ctx, 400, "invalid_request_error", "invalid_audio", "The file could not be read as audio. Send Ogg, WebM, MP4, MP3, FLAC or WAV.")
+            break
+        end
+        "too_long":
+            audio_error(ctx, 413, "invalid_request_error", "audio_too_long", "The recording is longer than the limit.")
+            break
+        end
+        "too_large":
+            audio_error(ctx, 413, "invalid_request_error", "audio_too_large", "The file is larger than the limit.")
+            break
+        end
+        "limit":
+            audio_error(ctx, 429, "rate_limit_exceeded", "rate_limit_exceeded", "You have used this hour's voice input. Try again a little later.")
+            break
+        end
+        "in_progress":
+            audio_error(ctx, 429, "rate_limit_exceeded", "too_many_parallel_requests", "Your previous recording is still being converted.")
+            break
+        end
+        "busy":
+            audio_error(ctx, 503, "server_error", "speech_busy", "Speech to text is busy right now. Try again in a moment.")
+            break
+        end
+        "timeout":
+            audio_error(ctx, 504, "server_error", "speech_timeout", "Speech to text took too long. Please try again.")
+            break
+        end
+        else:
+            audio_error(ctx, 503, "server_error", "speech_unavailable", "Speech to text is not available right now. Please try again later.")
+            break
+        end
+    end
+end
+
+func audio_field(part: mime.MultipartPart): str:
+    if compress.BufLen(part.body) > AUDIO_FIELD_MAX:
+        ret "?"
+    end
+    ret str.Trim(compress.BufToStrUnsafe(part.body))
+end
+
+func transcription(ctx: i64, uid: i64):
+    if not aispeech.Enabled() or not aispeech.Ready():
+        audio_outcome(ctx, "unavailable")
+        ret
+    end
+    limit := aispeech.MaxBytes()
+    if http.BodyLen(ctx) > limit + AUDIO_ENVELOPE:
+        audio_outcome(ctx, "too_large")
+        ret
+    end
+    mut form := http.Multipart(ctx)
+    defer mime.FreeMultipart(form)
+    mut file_at := -1
+    mut lang := ""
+    mut format := ""
+    mut i := 0
+    until i < form.items.Len():
+        part := form.items.Get(i)
+        switch part.name:
+            "file":
+                file_at = i
+                break
+            end
+            "language":
+                lang = str.Lower(audio_field(part))
+                break
+            end
+            "response_format":
+                format = str.Lower(audio_field(part))
+                break
+            end
+        end
+        i++
+    end
+    if file_at < 0:
+        audio_error(ctx, 400, "invalid_request_error", "missing_file", "Send the recording as multipart/form-data in a field named file.")
+        ret
+    end
+    if format.Len() > 0 and format != "json" and format != "text":
+        audio_error(ctx, 400, "invalid_request_error", "unsupported_response_format", "response_format must be json or text.")
+        ret
+    end
+    if lang.Len() == 0:
+        lang = aispeech.DefaultLanguage()
+    end
+    audio := form.items.Get(file_at)
+    size := compress.BufLen(audio.body)
+    if size > limit:
+        audio_outcome(ctx, "too_large")
+        ret
+    end
+    out := aispeech.Transcribe(uid, false, audio.body.data, size, lang)
+    if out.kind != "ok":
+        audio_outcome(ctx, out.kind)
+        ret
+    end
+    audio_cors(ctx)
+    http.SetStatus(ctx, 200)
+    if format == "text":
+        http.Text(ctx, out.text + "\n")
+        ret
+    end
+    http.Json(ctx, "{" + json.Member("text", out.text) + "}")
+end
+
+func transcribe_audio(ctx: i64):
+    mut heads := HashMap {} as HashMap<str, str>
+    heads.Put("authorization", http.Header(ctx, "Authorization"))
+    mut uid := ""
+    mut kid := ""
+    mut kname := ""
+    mut policy := KeyPolicy {}
+    if not key_owner(api_key(heads), uid, kid, kname, policy):
+        audio_error(ctx, 401, "invalid_request_error", "invalid_api_key", "Missing or invalid API key. Create one at https://ai.salamlang.ir/keys")
+        ret
+    end
+    aiweb.Enter()
+    transcription(ctx, uid.ToInt() as i64)
+    aiweb.Leave()
 end
 
 func key_json(
@@ -1984,6 +2429,10 @@ pub func Serve(c: tcp.Conn, method: str, raw_path: str, h: HashMap<str, str>, bo
 end
 
 pub func Routes(r &: router.Router):
+    each prefix in ["", "/v1", "/openai", "/openai/v1", "/api/v1"]:
+        router.Post(r, prefix + "/audio/transcriptions", transcribe_audio)
+        router.Options(r, prefix + "/audio/transcriptions", audio_preflight)
+    end
     router.Get(r, "/keys", list_keys)
     router.Post(r, "/keys", create_key)
     router.Delete(r, "/keys/:id", revoke_key)

@@ -1,5 +1,6 @@
 // Runs one page on the full page runtime and on the small one and compares them
-// after every click: the markup, the nodes that stay and the focused element.
+// after every click and key: the markup, the nodes that stay, the focused
+// element, what the fields show and the styles the browser computes.
 const fs = require("fs");
 const path = require("path");
 const { chromium } = require("playwright-core");
@@ -39,6 +40,10 @@ async function play(browser, file) {
   await page.goto("file://" + path.resolve(file));
   const look = () =>
     page.evaluate(() => {
+      const paint = (e) => {
+        const s = getComputedStyle(e);
+        return [e.nodeName, s.color, s.backgroundColor, s.padding].join(" ");
+      };
       const box = document.body.cloneNode(true);
       box.querySelectorAll("script").forEach((s) => {
         s.remove();
@@ -50,10 +55,25 @@ async function play(browser, file) {
         html: box.innerHTML.replace(/\s*\n\s*/g, ""),
         kept: now.map((e) => (old.has(e) ? e.nodeName : "+")).join(" "),
         focus: document.activeElement.id,
+        fields: [...document.querySelectorAll("input, textarea")]
+          .map((e) => [e.id, e.value, e.checked, e.selectionStart].join(" "))
+          .join("\n"),
+        style: now.map(paint).join("\n"),
       };
     });
   const steps = [await look()];
+  const type = async (id, text) => {
+    if (await page.$(id)) {
+      await page.type(id, text);
+      steps.push(await look());
+    }
+  };
   for (let i = 0; i < 7; i++) {
+    await type("#free", "f" + i);
+    await type("#note", "n" + i);
+    await type("#extra", "e" + i);
+    if (i % 3 === 0 && (await page.$("#agree"))) await page.click("#agree");
+    await type("#name", "ab");
     const inner = i % 2 && (await page.$("#in:not([disabled])"));
     await page.click(inner ? "#in" : "#go");
     await page.evaluate(() => new Promise(requestAnimationFrame));
@@ -77,7 +97,7 @@ async function play(browser, file) {
     check("no errors on the small runtime", !b.errors.length, b.errors.join());
     a.steps.forEach((want, i) => {
       const got = b.steps[i];
-      for (const part of ["html", "kept", "focus"]) {
+      for (const part of ["html", "kept", "focus", "fields", "style"]) {
         const same = classes(want[part]) === classes(got[part]);
         check(
           "step " + i + ": same " + part,

@@ -665,12 +665,17 @@ sheet with an `sI-` class prefix.
 
 A minified build, and every page the playground shows, carries only the part
 of this runtime that the page uses. When each region stands alone in the
-document and no view holds rows, form fields, `details`, `dialog` or an
+document and no view holds rows, a `select`, `details`, `dialog` or an
 instance of a repeated component, and the page has no routes, hooks or
 served state, the page gets a small runtime instead
 (`compiler/sal_layout/layout_webstate_small.salam`): draw a view, compare it
 with the last one, and move the changes into the nodes that are there.
 `tools/js/test-page-small.js` checks that both runtimes give the same page.
+
+A style that picks between written values, such as
+`background = on ? "red" : "green"`, becomes one class per value in the
+stylesheet, and the script only names the class. The style reader is sent only
+when a page builds a value while it runs, such as `width = 100% - pad`.
 
 A component with written variables inside `each` has no comments of its own:
 its elements are drawn inline by the instance (or page part, below) that

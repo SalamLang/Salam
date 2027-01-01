@@ -3,6 +3,8 @@ package nativegen
 const UNR_MAX_TRIP := 32
 const UNR_MAX_SIZE := 320
 const PEEL_MAX_SIZE := 160
+const NEST_MAX_SIZE := 800
+const NEST_MAX_LOOPS := 4
 
 pub struct Unr:
     pub inl: Vector<bool> = Vector {}
@@ -20,6 +22,8 @@ pub struct Unr:
     pub xblk: Vector<int> = Vector {}
     pub body: int = 0
     pub total: int = 0
+    pub nested: bool = false
+    pub nloops: int = 0
 end
 
 func unr_val(u &: Unr, v: int): int:
@@ -244,6 +248,203 @@ func unroll_sim_size(g &: Ng, u &: Unr, h: int, trips: int, bsz &: Vector<int>):
     ret tot
 end
 
+func nest_value(g &: Ng, u &: Unr, v: int, at: i64, out &: i64, depth: int): bool:
+    if is_cint(g, v):
+        out = g.v_i[v]
+        ret true
+    end
+    if v == u.iv:
+        out = norm_int(g, g.v_ty[v], at)
+        ret true
+    end
+    if depth == 0 or v < 0 or g.v_kind[v] != VK_INS:
+        ret false
+    end
+    d := g.v_def[v]
+    op := g.i_op[d]
+    ty := g.i_ty[d]
+    mut a := 0 as i64
+    if op == OP_SEXT or op == OP_ZEXT or op == OP_TRUNC:
+        if not nest_value(g, u, g.i_a[d], at, a, depth - 1):
+            ret false
+        end
+        src := g.v_ty[g.i_a[d]]
+        out = norm_int(g, ty, op == OP_ZEXT ? uval(g, src, a) as i64 : norm_int(g, src, a))
+        ret true
+    end
+    if op != OP_ADD and op != OP_SUB and op != OP_MUL:
+        ret false
+    end
+    mut b := 0 as i64
+    if not nest_value(g, u, g.i_a[d], at, a, depth - 1) or not nest_value(g, u, g.i_b[d], at, b, depth - 1):
+        ret false
+    end
+    mut ok := false
+    r := eval_bin(g, op, ty, a, b, ok)
+    out = norm_int(g, ty, r)
+    ret ok
+end
+
+func nest_trips(g &: Ng, u &: Unr, own &: Vector<int>, id: int, h: int, latch: int, pre: int, at: i64): int:
+    t := g.b_last[h]
+    if t < 0 or g.i_op[t] != OP_CBR:
+        ret -1
+    end
+    stay := own[g.i_b[t]] == id
+    if stay == (own[g.i_c[t]] == id):
+        ret -1
+    end
+    c := g.i_a[t]
+    if c < 0 or g.v_kind[c] != VK_INS:
+        ret -1
+    end
+    d := g.v_def[c]
+    if g.i_op[d] != OP_ICMP or g.i_blk[d] != h:
+        ret -1
+    end
+    mut iv := g.i_a[d]
+    mut lim := g.i_b[d]
+    mut p := g.i_x[d]
+    mut end_at := 0 as i64
+    if nest_value(g, u, iv, at, end_at, 4):
+        tmp := iv
+        iv = lim
+        lim = tmp
+        p = swap_pred(p)
+    end
+    if iv < 0 or g.v_kind[iv] != VK_INS or not nest_value(g, u, lim, at, end_at, 4):
+        ret -1
+    end
+    phi := g.v_def[iv]
+    if g.i_op[phi] != OP_PHI or g.i_blk[phi] != h:
+        ret -1
+    end
+    nx := phi_val_for(g, phi, latch)
+    mut v := 0 as i64
+    if nx < 0 or g.v_kind[nx] != VK_INS or not nest_value(g, u, phi_val_for(g, phi, pre), at, v, 4):
+        ret -1
+    end
+    sd := g.v_def[nx]
+    ty := g.v_ty[iv]
+    if (g.i_op[sd] != OP_ADD and g.i_op[sd] != OP_SUB) or g.i_a[sd] != iv or not is_cint(g, g.i_b[sd]) or
+        is_agg(g, ty) or is_flt(g, ty) or int_bits(g, ty) < 8:
+        ret -1
+    end
+    repeat UNR_MAX_TRIP + 1 in k:
+        if eval_icmp(g, g.v_ty[lim], p, v, end_at) != stay:
+            ret k
+        end
+        mut ok := false
+        nv := eval_bin(g, g.i_op[sd], ty, v, g.v_i[g.i_b[sd]], ok)
+        if not ok:
+            ret -1
+        end
+        v = norm_int(g, ty, nv)
+    end
+    ret -1
+end
+
+func nest_mark(g &: Ng, u &: Unr, own &: Vector<int>, id: int, h: int, latch: int): bool:
+    if own[h] != 0 or own[latch] != 0:
+        ret false
+    end
+    own[h] = id
+    u.wl.Clear()
+    if latch != h:
+        own[latch] = id
+        u.wl.Push(latch)
+    end
+    until u.wl.Len() > 0:
+        b := u.wl.Pop()
+        repeat g.b_npred[b] in q:
+            p := g.b_pred[g.b_ps[b] + q]
+            if own[p] == id:
+                continue
+            end
+            if not u.inl[p] or own[p] != 0 or g.b_order[p] < g.b_order[h]:
+                ret false
+            end
+            own[p] = id
+            u.wl.Push(p)
+        end
+    end
+    ret true
+end
+
+func nest_size(g &: Ng, u &: Unr, h: int, trips: int, bsz &: Vector<int>): int:
+    u.nloops = 0
+    if u.iv < 0 or u.ivals.Len() < trips:
+        ret -1
+    end
+    mut own := Vector {} as Vector<int>
+    repeat g.b_first.Len():
+        own.Push(0)
+    end
+    mut heads := Vector {} as Vector<int>
+    mut latches := Vector {} as Vector<int>
+    mut ok := true
+    each b in u.blocks:
+        if b == h:
+            continue
+        end
+        repeat g.b_npred[b] in q:
+            p := g.b_pred[g.b_ps[b] + q]
+            if p != h and g.b_order[p] >= g.b_order[b]:
+                heads.Push(b)
+                latches.Push(p)
+                if g.b_npred[b] != 2 or heads.Len() > NEST_MAX_LOOPS or
+                    not nest_mark(g, u, own, heads.Len(), b, p):
+                    ok = false
+                end
+            end
+        end
+        if not ok:
+            break
+        end
+    end
+    mut total := 0
+    mut k := 0
+    until ok and k < trips:
+        each b2 in u.blocks:
+            if b2 != h and own[b2] == 0:
+                total += bsz[b2]
+            end
+        end
+        mut id := 1
+        until ok and id <= heads.Len():
+            ih := heads[id - 1]
+            il := latches[id - 1]
+            first := g.b_pred[g.b_ps[ih]]
+            pre := first == il ? g.b_pred[g.b_ps[ih] + 1] : first
+            n := nest_trips(g, u, own, id, ih, il, pre, u.ivals[k])
+            ok = n >= 0
+            each b3 in u.blocks:
+                if ok and own[b3] == id:
+                    total += bsz[b3] * n
+                end
+            end
+            id++
+        end
+        k++
+    end
+    u.nloops = heads.Len()
+    own.Free()
+    heads.Free()
+    latches.Free()
+    ret ok ? total : -1
+end
+
+func nest_phis(g &: Ng, u &: Unr, b: int):
+    mut i := g.b_first[b]
+    until i >= 0 and g.i_op[i] == OP_PHI:
+        ni := g.v_def[u.vmap[g.i_res[i]]]
+        repeat g.i_pcount[i] in k:
+            g.pool[g.i_ps[ni] + 2 * k] = unr_val(u, g.pool[g.i_ps[i] + 2 * k])
+        end
+        i = g.i_next[i]
+    end
+end
+
 func unroll_ok(g &: Ng, u &: Unr, h: int, latch: int, trips: int): bool:
     mut n := 0
     mut succ := Vector {} as Vector<int>
@@ -298,6 +499,11 @@ func unroll_ok(g &: Ng, u &: Unr, h: int, latch: int, trips: int): bool:
         ret false
     end
     u.body = n
+    if u.nested:
+        u.total = nest_size(g, u, h, trips, bsz)
+        bsz.Free()
+        ret u.total >= 0 and u.total <= NEST_MAX_SIZE
+    end
     u.total = n * trips
     if n * trips <= UNR_MAX_SIZE:
         bsz.Free()
@@ -601,6 +807,11 @@ func unroll_one(g &: Ng, u &: Unr, h: int, latch: int, pre: int, trips: int):
                     j = g.i_next[j]
                 end
             end
+            if u.nested:
+                each b4 in order:
+                    nest_phis(g, u, b4)
+                end
+            end
             if u.side > 0:
                 side_note(g, u, h, nb0)
             end
@@ -681,17 +892,23 @@ func unroll_loops(g &: Ng): bool:
                     end
                 end
             end
+            u.nested = inner
+            trips := trip_count(g, u, h, b, pre)
             if inner:
-                if trip_count(g, u, h, b, pre) == 1 and once_loop(g, u, h, b):
+                if trips == 1 and once_loop(g, u, h, b):
                     done = true
                 end
-                continue
+                if done or g.off_unest:
+                    continue
+                end
             end
-            trips := trip_count(g, u, h, b, pre)
             if trips < 1 or not unroll_ok(g, u, h, b, trips):
                 continue
             end
             unroll_one(g, u, h, b, pre, trips)
+            if inner:
+                g.unr_more += trips * u.nloops
+            end
             if u.total > u.body:
                 g.unr_grow += u.total - u.body
             end

@@ -453,12 +453,12 @@ Not checked yet, so a program that strict mode accepts can still have these:
 - an element stored in a field, a global or a new struct inside a function value
   (phase 3);
 - data races inside a `@trusted` function, which has to do its own locking;
-- raw memory in the initializer of a global;
 - other `std` structs that hold raw memory or a handle and have no `Free` method, such as
   `compress.BitWriter`, `archive.Archive` and the archive file types;
 - `std/`, which is trusted, and the frees that the compiler inserts itself;
 - the code generated for pages, which is recognised by the names `salamWs*`,
-  `__salam_ws_*` and `__salam_ro_*`, so user code should not use those names.
+  `__salam_ws_*` and `__salam_ro_*`. Source files cannot use those names
+  (E426), so no other code gets this trust.
 
 ## Phases
 

@@ -1932,23 +1932,20 @@ func vf_frees_text(s &: Sema, v &: Vf, a &: at.Ast, call: int): bool:
     ret true
 end
 
-func vf_call(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
+func vf_raw_call(s &: Sema, v &: Vf, a &: at.Ast, nid: int): bool:
     callee := at.At(a, nid).a
     if callee != 0 and at.KindOf(a, callee) == at.AST_MEMBER and ow_is_mem_pkg(
         s, a, at.At(a, callee).a
     ):
-        if vf_frees_text(s, v, a, nid):
-            ret
-        end
         shown := co.Format1("'mem.%s'", co.ArgStr(at.At(a, callee).name))
         vf_raw(s, v, a, nid, shown)
-        ret
+        ret false
     end
     if callee != 0 and at.KindOf(a, callee) == at.AST_MEMBER and ow_is_vec(
         at.At(a, at.At(a, callee).a).type_str
     ) and str.Equals(su_method_key(at.At(a, callee).name), "alloc"):
         vf_raw(s, v, a, nid, co.Format1("'%s'", co.ArgStr(at.At(a, callee).name)))
-        ret
+        ret false
     end
     d := su_call_decl(s, nid)
     glue := d != 0 and str.StartsWith(at.At(a, d).name, "salamWs")
@@ -1966,7 +1963,19 @@ func vf_call(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
             end
         end
     end
-    vf_overlap(s, v, a, nid)
+    ret true
+end
+
+func vf_call(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
+    callee := at.At(a, nid).a
+    if callee != 0 and at.KindOf(a, callee) == at.AST_MEMBER and ow_is_mem_pkg(
+        s, a, at.At(a, callee).a
+    ) and vf_frees_text(s, v, a, nid):
+        ret
+    end
+    if vf_raw_call(s, v, a, nid):
+        vf_overlap(s, v, a, nid)
+    end
 end
 
 func vf_binder_live(s &: Sema, v &: Vf, a &: at.Ast, loop: int, name: str): bool:
@@ -2085,6 +2094,30 @@ func vf_free(v &: Vf):
     v.known_as.Free()
 end
 
+func vf_globals(s &: Sema, a &: at.Ast):
+    repeat s.glob_decl.Len() in i:
+        s.file = s.glob_file.Get(i)
+        s.global = s.glob_scope.Get(i)
+        mut v := Vf {}
+        vf_index(v, a, at.At(a, s.glob_decl.Get(i)).a, 0, 0)
+        each nid in v.order:
+            k := at.KindOf(a, nid)
+            ts := at.At(a, nid).type_str
+            if k == at.AST_CAST and (vf_ptr(ts) or str.StartsWith(ts, "extern func")) and
+                not ow_is_null(a, ow_strip_cast(a, nid)):
+                vf_raw(s, v, a, nid, co.Format1(i18.Tr("the cast to '%s'"), co.ArgStr(ts)))
+            end
+            if k == at.AST_CALL:
+                _rest := vf_raw_call(s, v, a, nid)
+            end
+        end
+        vf_free(v)
+    end
+    s.glob_decl.Clear()
+    s.glob_scope.Clear()
+    s.glob_file.Clear()
+end
+
 pub func SetStrict(mode: int):
     g_sm_strict = mode
 end
@@ -2101,6 +2134,7 @@ pub func SemaVerify(s &: Sema, a &: at.Ast, start: int, total: int):
     g_vf_lent = HashMap {} as HashMap<int, int>
     g_vf_from.Free()
     g_vf_from = HashMap {} as HashMap<str, int>
+    vf_globals(s, a)
     repeat total - start in k:
         i := start + k
         fnid := s.own_fns.Get(i)

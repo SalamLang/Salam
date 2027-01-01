@@ -121,8 +121,9 @@ too. A native chart keeps its tooltip inside the plot, where the web page lets
 it stick out. Month names and dates are written in Persian on Persian pages and
 in English on all others.
 
-A default design from `design.toml` is not seen natively yet, so set `design` on
-the page.
+A default design from `design.toml` or `salam.toml` is read when the program is
+built, with its own palettes and tokens, as on the web. Changing it needs a new
+build.
 
 ## Fonts
 

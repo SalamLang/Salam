@@ -1463,7 +1463,7 @@ not the libraries.
   `conv.invalid_char`, `conv.not_bool`, `conv.overflow`. Spaces around, one
   sign and Persian/Arabic digits are accepted; `ParseBool` reads
   `true 1 yes on` / `false 0 no off`. For a default use `ParseIntOr(s, fallback)`,
-  `ParseUintOr`, `AtoiOr`, `ParseFloatOr`, `ParseBoolOr`, `ParseHexOr`. The string methods
+  `ParseUintOr`, `ParseUintBytes(data, n, fallback)` (a field inside a buffer), `AtoiOr`, `ParseFloatOr`, `ParseBoolOr`, `ParseHexOr`. The string methods
   `to_int`/`to_float` stay lenient (0).
 - **`text`**: `ToUtf16(str): void*` (yours to `mem.Free`), `FromUtf16(void*): str`,
   `Utf16Len` (what JavaScript and browsers count), `Utf16UnitAt` (no bounds

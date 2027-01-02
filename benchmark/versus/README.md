@@ -55,6 +55,19 @@ that the row catches, while the port calls `conv.ParseUintOr`, which takes a fal
 `try conv.ParseUint(text) catch 0` the row takes 1.96 times as long as Blood, with the fallback 1.60
 times (22 paired runs, generic x86-64).
 
+Two rows have a second variant. It is not in the full run and does not replace the row:
+
+| Variant | Time against Blood | The row itself | Runs |
+| --- | --- | --- | --- |
+| `./bvr --only u64_to_str:one_buffer` | 0.90 | 1.50 | 24 |
+| `./bvr --only str_to_u64:known_length` | 1.20 | 1.59 | 32 |
+
+- `one_buffer` writes every number into the same buffer with `FormatUintInto`. Blood's source makes a
+  new text for each number, so it is not the same program, although Blood keeps such a short text
+  inside the value and allocates nothing for it.
+- `known_length` passes the length of each text to `conv.ParseUintBytes`. The lengths are measured
+  before the clock starts. A Blood text carries its length, a Salam `str` does not.
+
 ## Rules
 
 - Salam is a plain `salam build --release`. Blood is the faster of `--lto off` and `--lto thin` for

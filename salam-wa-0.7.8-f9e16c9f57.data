@@ -72544,10 +72544,11 @@ capacity: int = 0
 @fa "رزرو"
 pub func Reserve(need: int):
 if need <= this.capacity: ret end
-mut c := this.capacity as i64
-if c == 0: c = 4 end
 want := need as i64
-until c < want: c *= 2 end
+mut c := (this.capacity as i64) * 2
+if c < want: c = want end
+if c < (this.count as i64): c = this.count as i64 end
+if c < 4: c = 4 end
 if c > 2147483647: c = 2147483647 end
 if this.capacity == 0 and this.data != null:
 lent := this.data
@@ -72558,21 +72559,18 @@ this.data = mem.MustReallocate(this.data as void*, (c as u64) * size(T)) as T*
 end
 this.capacity = c as int
 end
+noinline func grow():
+if this.count >= 2147483647: salam_panic("Vector.push: too many elements") end
+this.Reserve(this.count + 1)
+end
 pub func _lend():
 this.capacity = 0
 end
 @en "Push"
 @fa "افزودن"
 pub func Push(x: T):
+if this.count >= this.capacity: this.grow() end
 c := this.count
-if c < this.capacity:
-d := this.data
-d[c] = x
-this.count = c + 1
-ret
-end
-if c >= 2147483647: salam_panic("Vector.push: too many elements") end
-this.Reserve(c + 1)
 d := this.data
 d[c] = x
 this.count = c + 1
@@ -486453,6 +486451,27 @@ ready.Push(((pfds as i64 + (j * 8 + 6) as i64) as i16*)[0] as int)
 end
 end
 end
+if SALAM_OS_WINDOWS:
+func _connect_within(sock: Socket, sa: void*, alen: int, millis: int): bool:
+deadline := sync.NowMs() + millis as i64
+mut waiting := Vector {} as Vector<i64>
+defer waiting.Free()
+waiting.Push(sock.fd)
+SetNonBlocking(sock, true)
+mut state := _start_connect(sock.fd, sa, alen)
+until state == 0:
+left := (deadline - sync.NowMs()) as int
+if left <= 0: break end
+mut ready := Vector {} as Vector<int>
+_wait_writable(waiting, left, ready)
+failed := _sock_error(sock.fd) != 0
+if failed or ready.Get(0) != 0: state = failed or (ready.Get(0) & 16) == 0 ? -1 : 1 end
+ready.Free()
+end
+SetNonBlocking(sock, false)
+ret state > 0
+end
+end
 func _race_connect(
 addrs &: Vector<i64>,
 lens &: Vector<int>,
@@ -486725,7 +486744,11 @@ if sock.fd < 0: ret closed end
 if millis > 0: SetTimeout(sock, millis) end
 mut failed := false
 if SALAM_OS_WINDOWS:
+if millis > 0:
+failed = not _connect_within(sock, address as void*, length, millis)
+else:
 failed = connect(_sk(sock.fd), address as void*, length) != 0
+end
 else:
 failed = connect(sock.fd as int, address as void*, length) != 0
 end

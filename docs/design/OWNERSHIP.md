@@ -193,8 +193,9 @@ happens inside a function that only passes the container on. If every one of
 them only reads the argument, a by-value container is not moved by the call.
 Only growth and this read-only case use the join. What the compiler frees by
 itself does not: a string passed to a `dyn` method is still treated as kept.
-Types converted to `dyn` after a package was analyzed are not seen inside that
-package, so a growth there can be missed.
+The program is checked after all its files and packages are loaded, so it does
+not matter in which file the conversion is. A warm build also checks the
+standard library on its own, before it gets the program.
 
 A local callback has one known callee: a name bound once, without `mut`, to a
 lambda, and only ever called in the same function. Its calls use what the
@@ -216,11 +217,33 @@ shadows is not followed.
 
 A captured struct that holds a `Vector` or `HashMap` is followed through its
 fields: `holder.items.Push(n)` in the lambda counts as growth of
-`holder.items`. This needs the lambda to use the struct only through fields,
-without assigning them, passing them by reference, taking their address or
-calling a method of a struct; otherwise the struct is not followed. A field
-reached through a pointer is shared with the outer name, so growing it is not
-a problem.
+`holder.items`. Calls are followed too: a method of the struct
+(`holder.Add(n)`), a function that takes it by reference or by value, and the
+functions those call, each one read once. Setting another field, such as
+`holder.count = n`, changes nothing. These are not reported:
+
+- growth of a field that the lambda, a method or a function that gets the
+  struct by reference has assigned before, because it may then belong to the new
+  container. "Before" means earlier in the source: an assignment inside an `if`
+  counts also when it does not run, so growth after it can be missed;
+- growth that the lambda itself stores back with `Set` or `Put`, as in
+  `grid.Set(0, holder.items)`. The store has to run every time after the growth
+  (the same block or the one around it, with no `ret`, `break` or `continue` in
+  between), and it has to go to the element that the struct was made from: the
+  same container and the same slot, written as the same literal or the same name
+  that never changes. The lambda may set the field to an empty value after the
+  store.
+
+The struct is not followed when the lambda assigns it as a whole, copies it to
+another name, takes its address, uses it in a nested lambda, or passes it to a
+function that keeps it or whose body is not known (a function value, `dyn` or
+C). A field reached through a pointer is shared with the outer name, so growing
+it is not a problem.
+
+Structs passed by value are followed through four calls inside each other. A
+deeper call, or a function that passes its copy to itself, ends the check: for
+the whole struct no growth in the lambda is reported, for a field only the
+growth of that call is not.
 
 A callback parameter is followed when the program shows every value it can get
 (`sema_ownpass.salam`): the function is private, not generic, not a method and

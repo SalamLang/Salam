@@ -2092,8 +2092,10 @@ closure that captures nothing), or when one store in the function fills its
 first slot and runs before every path to the call, the call names the function
 directly. Nothing writes that slot after the closure is built. The pass runs
 before the inliner and again after it, up to three more rounds, because
-inlining `fold` is what makes its closure parameters known. Calls of a closure
-that came in from outside, or that is one of two, stay as they are.
+inlining `fold` is what makes its closure parameters known. Those later rounds
+look only at the calls that just became known, so other calls in the function do
+not get a second chance to be inlined. Calls of a closure that came in from
+outside, or that is one of two, stay as they are.
 
 `closure_hof_chain` in `benchmark/bvr` takes 0.41 of its former CPU time (median
 of 12 alternating pairs). `SALAM_NG_OFF=envcall` turns it off.

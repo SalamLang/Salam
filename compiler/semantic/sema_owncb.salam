@@ -40,6 +40,8 @@ struct OcbWalk:
     pub seen: Vector<str> = Vector {}
     pub seen_from: Vector<int> = Vector {}
     pub seen_to: Vector<int> = Vector {}
+    pub seen_low: Vector<int> = Vector {}
+    pub open: int = -1
     pub step: int = 0
     pub here: int = 0
     pub level: int = 0
@@ -599,6 +601,7 @@ func ocb_walk_free(w &: OcbWalk):
     w.seen.Free()
     w.seen_from.Free()
     w.seen_to.Free()
+    w.seen_low.Free()
 end
 
 func ocb_grow(w &: OcbWalk, path: str):
@@ -640,6 +643,25 @@ func ocb_again(w &: OcbWalk, i: int):
             ocb_grow(w, w.grown.Get(g))
         end
     end
+end
+
+func ocb_tie(w &: OcbWalk, low: int):
+    if w.open >= 0 and low < w.seen_low.Get(w.open):
+        w.seen_low.Set(w.open, low)
+    end
+end
+
+func ocb_repeat(w &: OcbWalk, i: int):
+    mut root := i
+    until w.seen_low.Get(root) < root:
+        root = w.seen_low.Get(root)
+    end
+    if w.seen_to.Get(root) >= 0:
+        ocb_again(w, root)
+        ret
+    end
+    ocb_again(w, i)
+    ocb_tie(w, root)
 end
 
 func ocb_was_set(w &: OcbWalk, g: int): bool:
@@ -699,16 +721,21 @@ func ocb_follow(
     key := co.Share(d + ":" + slot + ":" + path)
     repeat w.seen.Len() in i:
         if str.Equals(w.seen.Get(i), key):
-            ocb_again(w, i)
+            ocb_repeat(w, i)
             ret
         end
     end
     at_seen := w.seen.Len()
     w.seen.Push(key)
     w.seen_from.Push(w.log.Len())
-    w.seen_to.Push(0)
+    w.seen_to.Push(-1)
+    w.seen_low.Push(at_seen)
+    outer := w.open
+    w.open = at_seen
     ocb_enter(s, a, d, slot, path, w)
+    w.open = outer
     w.seen_to.Set(at_seen, w.log.Len())
+    ocb_tie(w, w.seen_low.Get(at_seen))
 end
 
 func ocb_plain(ts: str): bool:
@@ -841,7 +868,12 @@ func ocb_walk(s &: Sema, a &: at.Ast, body: int, name: str, prefix: str, w &: Oc
     pm.Free()
 end
 
-func ocb_first(o &: Ow, a &: at.Ast, cap: int, path: str): int:
+func ocb_emptied(a &: at.Ast, set: int): bool:
+    val := ow_strip_cast(a, at.At(a, set).b)
+    ret val != 0 and at.KindOf(a, val) == at.AST_STRUCT_LIT and at.ChildCount(a, val) == 0
+end
+
+func ocb_first(o &: Ow, a &: at.Ast, cap: int, path: str, lam: int, store: int): int:
     name := at.At(a, cap).name
     decl := ocb_local(o, a, name, true)
     mut e := decl == 0 ? 0 : ow_strip_cast(a, at.At(a, decl).a)
@@ -872,7 +904,9 @@ func ocb_first(o &: Ow, a &: at.Ast, cap: int, path: str): int:
     end
     mut refs := Vector {} as Vector<int>
     su_collect_refs(a, o.body, name, refs)
+    mut stored := false
     each r in refs:
+        stored = stored or ocg_within(o.pm, r, store)
         mut top := r
         mut p := su_parent(o.pm, top)
         until p != 0 and at.KindOf(a, p) == at.AST_MEMBER and at.At(a, p).a == top:
@@ -880,7 +914,8 @@ func ocb_first(o &: Ow, a &: at.Ast, cap: int, path: str): int:
             p = su_parent(o.pm, top)
         end
         if p != 0 and at.KindOf(a, p) == at.AST_ASSIGN and at.At(a, p).a == top and
-            ocb_within(path, ocb_chain(a, r, top, "")):
+            ocb_within(path, ocb_chain(a, r, top, "")) and
+            not (stored and ocg_within(o.pm, r, lam) and ocb_emptied(a, p)):
             e = 0
         end
     end
@@ -893,9 +928,11 @@ func ocb_same(o &: Ow, a &: at.Ast, lam: int, x: int, y: int): bool:
         ret false
     end
     if at.KindOf(a, x) == at.AST_LITERAL:
-        ret at.At(a, x).value_kind == at.At(a, y).value_kind and
-            at.At(a, x).value_int == at.At(a, y).value_int and
-            str.Equals(at.At(a, x).value_str, at.At(a, y).value_str)
+        u := at.At(a, x)
+        v := at.At(a, y)
+        ret u.value_kind == v.value_kind and u.value_int == v.value_int and
+            u.value_hi == v.value_hi and u.value_bool == v.value_bool and
+            u.value_float == v.value_float and str.Equals(u.value_str, v.value_str)
     end
     name := at.At(a, x).name
     ret at.KindOf(a, x) == at.AST_IDENTIFIER and str.Equals(name, at.At(a, y).name) and
@@ -994,7 +1031,7 @@ func ocb_kept(
     repeat w.back.Len() in k:
         store := w.back_call.Get(k)
         if str.Equals(path, w.back.Get(k)) and ocb_always(a, pm, w, g, store) and
-            ocb_restores(o, a, lam, ocb_first(o, a, cap, path), store):
+            ocb_restores(o, a, lam, ocb_first(o, a, cap, path, lam, store), store):
             ret false
         end
     end

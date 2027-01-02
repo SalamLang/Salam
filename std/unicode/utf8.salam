@@ -1,0 +1,108 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package unicode
+
+import cpu.lanes
+
+if SALAM_ARCH_X64 or SALAM_ARCH_ARM64:
+    inline func _u8_ascii(p: void*, at: int): bool:
+        ret (((p as i64 + at as i64) as u64*)[0] & (0x8080808080808080 as u64)) == 0
+    end
+else:
+    inline func _u8_ascii(p: void*, at: int): bool:
+        b := (p as i64 + at as i64) as u8*
+        ret (b[0] | b[1] | b[2] | b[3] | b[4] | b[5] | b[6] | b[7]) < 128
+    end
+end
+
+inline func _u8_more(c: u8): bool: ret (c & 0xC0) == 0x80 end
+
+func _u8_step(p: u8*, left: int): int:
+    a := p[0]
+    if a < 0x80: ret 1 end
+    if a < 0xC2 or left < 2: ret 0 end
+    b := p[1]
+    if a < 0xE0: ret _u8_more(b) ? 2 : 0 end
+    if left < 3 or not _u8_more(b) or not _u8_more(p[2]): ret 0 end
+    if a < 0xF0:
+        if (a == 0xE0 and b < 0xA0) or (a == 0xED and b > 0x9F): ret 0 end
+        ret 3
+    end
+    if left < 4 or a > 0xF4 or not _u8_more(p[3]): ret 0 end
+    ret (a == 0xF0 and b < 0x90) or (a == 0xF4 and b > 0x8F) ? 0 : 4
+end
+
+func _u8_plain(p: void*, from: int, n: int): bool:
+    mut i := from
+    until i < n:
+        if i + 8 <= n and _u8_ascii(p, i):
+            i += 8
+            continue
+        end
+        step := _u8_step((p as i64 + i as i64) as u8*, n - i)
+        if step == 0: ret false end
+        i += step
+    end
+    ret true
+end
+
+if SALAM_ARCH_X64:
+    inline func _u8_all(b: int): u128:
+        w := (b as u64) * (0x0101010101010101 as u64)
+        ret lanes.Join(w, w)
+    end
+
+    func _u8_lanes(p: void*, n: int): bool:
+        first_high := lanes.Join(0x0202020202020202 as u64, 0x4915012180808080 as u64)
+        first_low := lanes.Join(0xCBCBCB8B8383A3E7 as u64, 0xCBCBDBCBCBCBCBCB as u64)
+        second_high := lanes.Join(0x0101010101010101 as u64, 0x01010101BABAAEE6 as u64)
+        nibble := _u8_all(15)
+        top := _u8_all(128)
+        third := _u8_all(0x60)
+        fourth := _u8_all(0x70)
+        ends := lanes.Join(0xFFFFFFFFFFFFFFFF as u64, 0xBFDFEFFFFFFFFFFF as u64)
+        mut last := 0 as u128
+        mut bad := 0 as u128
+        mut i := 0
+        until i + 16 <= n:
+            x := lanes.Load(p, i as i64)
+            if lanes.Mask8(x) == 0:
+                bad |= lanes.SubSat8(last, ends)
+                last = 0
+                i += 16
+                continue
+            end
+            before := lanes.Align8(x, last, 15)
+            kind := lanes.Shuffle8(first_high, lanes.Shr16(before, 4) & nibble) & lanes.Shuffle8(first_low, before & nibble) & lanes.Shuffle8(second_high, lanes.Shr16(x, 4) & nibble)
+            more := lanes.SubSat8(lanes.Align8(x, last, 14), third) | lanes.SubSat8(lanes.Align8(x, last, 13), fourth)
+            bad |= (more & top) ^ kind
+            last = x
+            i += 16
+        end
+        if lanes.Mask8(lanes.Eq8(bad, 0 as u128)) != 65535: ret false end
+        b := p as u8*
+        mut back := 0
+        until back < 3 and _u8_more(b[i - back - 1]): back++ end
+        ret _u8_plain(p, b[i - back - 1] >= 0xC0 ? i - back - 1 : i, n)
+    end
+end
+
+@en "ValidUtf8"
+@fa "یوتی‌اف۸ معتبر"
+pub func ValidUtf8(p: void*, n: int): bool:
+    if SALAM_ARCH_X64:
+        if n >= 32 and lanes.Lowered() and lanes.HasShuffle(): ret _u8_lanes(p, n) end
+    end
+    ret _u8_plain(p, 0, n)
+end

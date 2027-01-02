@@ -49,8 +49,8 @@ export BVR_ZSTD_FRAME=/path/to/blood/bench/bvr/fixtures/zstd_frame.bin
 ```
 
 A row that Blood writes with its standard library uses `std` here. Where `std` has no such function
-(unsigned parse, popcount, UTF-8 check), or where it would measure the text again on every call
-(search from an offset), the port has a short local function instead.
+(popcount, UTF-8 check), or where it would measure the text again on every call (search from an
+offset), the port has a short local function instead.
 
 ## Rules
 

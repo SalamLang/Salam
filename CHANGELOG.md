@@ -266,6 +266,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - Faster `matrix.MatMul` for small matrices and for sizes that are not a multiple of 4x8: the leftover columns are computed four at a time. The results are the same bit for bit.
 
+- The native backend adds up bytes (`sum += b[i]` with `u8` items) and the eight byte sums at the end of a bit count (`(x * 0x0101010101010101) >> 56`) with `psadbw`, 16 bytes at a time. Adding the bytes of a large buffer takes 0.1 (into `u64`) or 0.3 to 0.6 (into `int`) of the time, counting the bits of a large bitset 0.57; below 16 bytes a sum takes up to 0.5 ns longer.
 - Faster hashing of `str` map keys in the LLVM and native backends: four bytes at a time instead of one. The hash values are the same.
 
 - Faster `collections.Counter`: `Add` and `AddN` look the key up once instead of twice.

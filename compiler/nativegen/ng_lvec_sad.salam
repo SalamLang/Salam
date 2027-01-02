@@ -1,0 +1,150 @@
+package nativegen
+
+const LV_RK_SAD := 8
+const LV_SADS := 10
+const LV_BYTE_ONES := 0x0101010101010101 as i64
+
+func lv_bits_max(g &: Ng, v: int, depth: int): i64:
+    if v < 0 or depth > 6:
+        ret -1
+    end
+    if g.v_kind[v] == VK_INT:
+        ret g.v_ty[v] == T_I64 ? g.v_i[v] : -1 as i64
+    end
+    if g.v_kind[v] != VK_INS:
+        ret -1
+    end
+    i := g.v_def[v]
+    op := g.i_op[i]
+    if op == OP_BITCAST and g.v_ty[g.i_a[i]] == T_I64:
+        ret lv_bits_max(g, g.i_a[i], depth + 1)
+    end
+    if op == OP_AND:
+        ret lv_bits_max(g, g.i_a[i], depth + 1) & lv_bits_max(g, g.i_b[i], depth + 1)
+    end
+    if op == OP_OR or op == OP_XOR:
+        ret lv_bits_max(g, g.i_a[i], depth + 1) | lv_bits_max(g, g.i_b[i], depth + 1)
+    end
+    ret -1
+end
+
+func lv_bytes_fit(g &: Ng, v: int): bool:
+    m := lv_bits_max(g, v, 0)
+    mut sum := 0
+    repeat 8 in k: sum += ((m >> ((k * 8) as i64)) & (255 as i64)) as int end
+    ret sum < 256
+end
+
+func lv_sad_ins(g &: Ng, r &: Lv, v: int): int:
+    if v < 0 or g.v_kind[v] != VK_INS or g.v_uses[v] != 1:
+        ret -1
+    end
+    i := g.v_def[v]
+    ret g.i_blk[i] == r.w ? i : -1
+end
+
+func lv_sad_word(g &: Ng, r &: Lv, i: int): int:
+    if g.i_ty[i] != T_I64 or not is_cint(g, g.i_b[i]) or g.v_i[g.i_b[i]] != (56 as i64):
+        ret -1
+    end
+    m := lv_sad_ins(g, r, g.i_a[i])
+    if m < 0 or g.i_op[m] != OP_MUL:
+        ret -1
+    end
+    mut x := -1
+    if is_cint(g, g.i_b[m]) and g.v_i[g.i_b[m]] == LV_BYTE_ONES:
+        x = g.i_a[m]
+    else is_cint(g, g.i_a[m]) and g.v_i[g.i_a[m]] == LV_BYTE_ONES:
+        x = g.i_b[m]
+    end
+    if x < 0 or not lv_in(g, r, x) or not lv_bytes_fit(g, x):
+        ret -1
+    end
+    r.sadi.Push(m)
+    ret x
+end
+
+func lv_sad_src(g &: Ng, r &: Lv, v0: int): int:
+    mut v := v0
+    repeat 4:
+        i := lv_sad_ins(g, r, v)
+        if i < 0:
+            ret -1
+        end
+        op := g.i_op[i]
+        from := g.i_a[i]
+        r.sadi.Push(i)
+        if op == OP_LSHR:
+            ret lv_sad_word(g, r, i)
+        end
+        if op == OP_ZEXT and g.v_ty[from] == T_I8:
+            ret lv_in(g, r, from) ? from : -1
+        end
+        wider := (op == OP_ZEXT or op == OP_SEXT) and g.v_ty[from] == T_I32
+        if not wider and not (op == OP_TRUNC and g.i_ty[i] == T_I32):
+            ret -1
+        end
+        v = from
+    end
+    ret -1
+end
+
+func lv_add_sad(g &: Ng, r &: Lv, d: int, v: int): bool:
+    if not r.sad:
+        ret false
+    end
+    keep := r.sadi.Len()
+    src := lv_sad_src(g, r, v)
+    if src < 0:
+        until r.sadi.Len() > keep: _gone := r.sadi.Pop() end
+        ret false
+    end
+    r.sadr.Push(d)
+    r.sads.Push(src)
+    ret true
+end
+
+func lv_sad_of(r &: Lv, d: int): int:
+    repeat r.sadr.Len() in k:
+        if r.sadr[k] == d:
+            ret r.sads[k]
+        end
+    end
+    ret -1
+end
+
+func lv_sad_part(r &: Lv, i: int): bool:
+    each x in r.sadi:
+        if x == i:
+            ret true
+        end
+    end
+    ret false
+end
+
+func lv_sad_ok(g &: Ng, r &: Lv, d: int): bool:
+    src := lv_sad_of(r, d)
+    if g.v_ty[src] == T_I8:
+        ret lv_byte_ok(g, r, src) and lv_set_lane(r, 1)
+    end
+    ret lv_data_ok(g, r, src) and lv_cls(r, src) == LV_VEC and lv_set_lane(r, 8)
+end
+
+func lv_sad_rest(g &: Ng, r &: Lv): bool:
+    if r.sadr.Len() == 0 or r.sadr.Len() != r.reds.Len() or r.stores.Len() > 0:
+        ret false
+    end
+    each src in r.sads:
+        if g.v_ty[src] != T_I8:
+            ret false
+        end
+    end
+    ret true
+end
+
+func lv_sad_emit(g &: Ng, r &: Lv, ck: int, vb: int, d: int, acc: int): int:
+    src := lv_sad_of(r, d)
+    x := lv_vget(g, r, ck, src, g.v_ty[src] == T_I8 ? T_V16I8 : T_V2I64)
+    sums := lv_emit(g, vb, OP_VSADB, T_V2I64, x, -1)
+    ret lv_emit(g, vb, OP_ADD, T_V2I64, acc, sums)
+end

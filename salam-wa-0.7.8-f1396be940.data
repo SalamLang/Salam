@@ -83033,11 +83033,16 @@ mut _crc_table := _crc_build()
 inline func _xx_rotl(x: u64, r: int): u64:
 ret (x << r) | (x >> (64 - r))
 end
+if (SALAM_ARCH_X64 or SALAM_ARCH_ARM64) and not defined(SALAM_JS):
+inline func _xx_rd32(bp: u8*, i: int): u64: ret ((bp as i64 + i as i64) as u32*)[0] end
+inline func _xx_rd64(bp: u8*, i: int): u64: ret ((bp as i64 + i as i64) as u64*)[0] end
+else:
 inline func _xx_rd32(bp: u8*, i: int): u64:
 ret (bp[i] as u64) | ((bp[i + 1] as u64) << 8) | ((bp[i + 2] as u64) << 16) | ((bp[i + 3] as u64) << 24)
 end
 inline func _xx_rd64(bp: u8*, i: int): u64:
 ret _xx_rd32(bp, i) | (_xx_rd32(bp, i + 4) << 32)
+end
 end
 inline func _xx_round(acc: u64, inp: u64): u64:
 ret _xx_rotl(acc + inp * _XX_P2, 31) * _XX_P1
@@ -83046,21 +83051,21 @@ inline func _xx_merge(acc: u64, val: u64): u64:
 ret (acc ^ _xx_round(0 as u64, val)) * _XX_P1 + _XX_P4
 end
 func _crc_build(): u32*:
-t := mem.AllocateZeroed(1024 as u64) as u32*
-mut i := 0
-until i < 256:
-mut c := i as u32
-mut k := 0
-until k < 8:
-if (c & (1 as u32)) != (0 as u32):
-c = (c >> 1) ^ _CRC32_POLY
-else:
-c >>= 1
+t := mem.AllocateZeroed(8192 as u64) as u32*
+mut c := 1 as u32
+mut at := 128
+until at > 0:
+c = (c >> 1) ^ ((c & (1 as u32)) * _CRC32_POLY)
+mut from := 0
+until from < 256:
+t[at + from] = c ^ t[from]
+from += at * 2
 end
-k++
+at /= 2
 end
-t[i] = c
-i++
+repeat 256 to 2047 in i:
+last := t[i - 256]
+t[i] = (last >> 8) ^ t[(last & (255 as u32)) as int]
 end
 ret t
 end
@@ -83071,6 +83076,16 @@ bp := p as u8*
 t := _crc_table
 mut crc := state ^ (0xFFFFFFFF as u32)
 mut i := 0
+if (SALAM_ARCH_X64 or SALAM_ARCH_ARM64) and not defined(SALAM_JS):
+until i + 8 <= n:
+w := _xx_rd64(bp, i) ^ (crc as u64)
+low := w as u32
+high := (w >> 32) as u32
+crc = t[1792 + (low & 255) as int] ^ t[1536 + ((low >> 8) & 255) as int] ^ t[1280 + ((low >> 16) & 255) as int] ^ t[1024 + (low >> 24) as int]
+crc ^= t[768 + (high & 255) as int] ^ t[512 + ((high >> 8) & 255) as int] ^ t[256 + ((high >> 16) & 255) as int] ^ t[(high >> 24) as int]
+i += 8
+end
+end
 until i < n:
 crc = t[((crc ^ (bp[i] as u32)) & (255 as u32)) as int] ^ (crc >> 8)
 i++
@@ -214041,7 +214056,47 @@ ret
 end
 end
 end
-noinline func _read_varint_rest(r &: compress.ByteReader): u64 throw:
+if not SALAM_JS and (SALAM_ARCH_X64 or SALAM_ARCH_ARM64):
+inline func _varint_word(r &: compress.ByteReader, at: int, value &: u64): bool:
+word := ((r.data as i64 + (at as i64)) as u64*)[0]
+stop := ~word & 0x8080808080808080
+if stop == 0: ret false end
+mask := stop ^ (stop - 1)
+mut w := word & mask & 0x7f7f7f7f7f7f7f7f
+w = (w & 0x007f007f007f007f) | ((w & 0x7f007f007f007f00) >> 1)
+w = (w & 0x00003fff00003fff) | ((w & 0x3fff00003fff0000) >> 2)
+w = (w & 0x000000000fffffff) | ((w & 0x0fffffff00000000) >> 4)
+r.pos = at + ((((mask & 0x0101010101010101) * 0x0101010101010101) >> 56) as int)
+value = w
+ret true
+end
+else:
+inline func _varint_word(_r: compress.ByteReader, _at: int, _value: u64): bool: ret false end
+end
+@en "MakeTag"
+@fa "ساخت برچسب"
+pub func MakeTag(fieldNum: int, wireType: int): u64:
+ret ((fieldNum as u64) << (3 as u64)) | (wireType as u64)
+end
+@en "WriteVarint"
+@fa "نوشتن عدد متغیر"
+pub func WriteVarint(buf &: compress.ByteBuf, n: u64):
+if buf.len < 0 or buf.cap - buf.len < 10:
+_write_varint_rest(buf, n)
+ret
+end
+bytes := buf.data as u8*
+mut at := buf.len
+mut v := n
+until v > 127:
+bytes[at] = ((v & 127) | 128) as u8
+v >>= 7
+at++
+end
+bytes[at] = v as u8
+buf.len = at + 1
+end
+pub noinline func _read_varint_rest(r &: compress.ByteReader): u64 throw:
 start := r.pos
 mut result := 0 as u64
 mut shift := 0 as u64
@@ -214072,24 +214127,7 @@ throw _pb_err(
 ErrorKind.OutOfRange, "varint is longer than 10 bytes", start, "protobuf.varint_overflow"
 )
 end
-if not SALAM_JS and (SALAM_ARCH_X64 or SALAM_ARCH_ARM64):
-inline func _varint_word(r &: compress.ByteReader, at: int, value &: u64): bool:
-word := ((r.data as i64 + (at as i64)) as u64*)[0]
-stop := ~word & 0x8080808080808080
-if stop == 0: ret false end
-mask := stop ^ (stop - 1)
-mut w := word & mask & 0x7f7f7f7f7f7f7f7f
-w = (w & 0x007f007f007f007f) | ((w & 0x7f007f007f007f00) >> 1)
-w = (w & 0x00003fff00003fff) | ((w & 0x3fff00003fff0000) >> 2)
-w = (w & 0x000000000fffffff) | ((w & 0x0fffffff00000000) >> 4)
-r.pos = at + ((((mask & 0x0101010101010101) * 0x0101010101010101) >> 56) as int)
-value = w
-ret true
-end
-else:
-inline func _varint_word(_r: compress.ByteReader, _at: int, _value: u64): bool: ret false end
-end
-func _take_varint(r &: compress.ByteReader, value &: u64): bool:
+pub func _take_varint(r &: compress.ByteReader, value &: u64): bool:
 at := r.pos
 if r.bad or at < 0 or at >= r.len: ret false end
 bytes := r.data as u8*
@@ -214120,29 +214158,6 @@ if top > 1: ret false end
 r.pos = i + 1
 value = result | (top << 63)
 ret true
-end
-@en "MakeTag"
-@fa "ساخت برچسب"
-pub func MakeTag(fieldNum: int, wireType: int): u64:
-ret ((fieldNum as u64) << (3 as u64)) | (wireType as u64)
-end
-@en "WriteVarint"
-@fa "نوشتن عدد متغیر"
-pub func WriteVarint(buf &: compress.ByteBuf, n: u64):
-if buf.len < 0 or buf.cap - buf.len < 10:
-_write_varint_rest(buf, n)
-ret
-end
-bytes := buf.data as u8*
-mut at := buf.len
-mut v := n
-until v > 127:
-bytes[at] = ((v & 127) | 128) as u8
-v >>= 7
-at++
-end
-bytes[at] = v as u8
-buf.len = at + 1
 end
 @en "ReadVarint"
 @fa "خواندن عدد متغیر"
@@ -247501,6 +247516,207 @@ defer ring.Free()
 ret g
 end
 package graph
+import pool
+func _girth_level(
+g &: Graph, e: int, seen &: Vector<int>, queue &: Vector<int>, head &: int, own: int, other: int
+): bool:
+last := queue.Len()
+until head < last:
+x := queue.Get(head)
+head++
+mut k := g.AdjStart(x)
+stop := g.AdjStop(x)
+until k < stop:
+if g.AdjEdge(k) != e:
+y := g.AdjNode(k)
+mark := seen.Get(y)
+if mark == other: ret true end
+if mark != own:
+seen.Set(y, own)
+queue.Push(y)
+end
+end
+k++
+end
+end
+ret false
+end
+func _edge_girth(
+g &: Graph, e: int, seen &: Vector<int>, left &: Vector<int>, right &: Vector<int>
+): int:
+u := g.EdgeFrom(e)
+v := g.EdgeTo(e)
+if u == v: ret 1 end
+a := 2 * e + 1
+b := 2 * e + 2
+left.Clear()
+right.Clear()
+left.Push(u)
+right.Push(v)
+seen.Set(u, a)
+seen.Set(v, b)
+mut hl := 0
+mut hr := 0
+mut length := 1
+until hl < left.Len() and hr < right.Len():
+length++
+if left.Len() - hl <= right.Len() - hr:
+if _girth_level(g, e, seen, left, hl, a, b): ret length end
+else:
+if _girth_level(g, e, seen, right, hr, b, a): ret length end
+end
+end
+ret 0
+end
+func _edge_girth_range(g: Graph, girths: Vector<int>, from: int, to_edge: int):
+mut view := g
+mut out := girths
+mut seen := Vector {} as Vector<int>
+defer seen.Free()
+mut left := Vector {} as Vector<int>
+defer left.Free()
+mut right := Vector {} as Vector<int>
+defer right.Free()
+FillInt(seen, view.n, 0)
+mut e := from
+until e < to_edge:
+out.Set(e, _edge_girth(view, e, seen, left, right))
+e++
+end
+end
+@en "EdgeGirth"
+@fa "کمر یال"
+pub func EdgeGirth(g &: Graph, e: int): int:
+if g.directed or e < 0 or e >= g.Size(): ret GRAPH_NONE end
+g.Build()
+mut seen := Vector {} as Vector<int>
+defer seen.Free()
+mut left := Vector {} as Vector<int>
+defer left.Free()
+mut right := Vector {} as Vector<int>
+defer right.Free()
+FillInt(seen, g.n, 0)
+ret _edge_girth(g, e, seen, left, right)
+end
+@en "EdgeGirths"
+@fa "کمر یال ها"
+pub func EdgeGirths(g &: Graph): Vector<int>:
+mut girths := Vector {} as Vector<int>
+if g.directed: ret girths end
+g.Build()
+FillInt(girths, g.Size(), 0)
+_edge_girth_range(g, girths, 0, g.Size())
+ret girths
+end
+@en "EdgeGirthsParallel"
+@fa "کمر یال ها موازی"
+pub func EdgeGirthsParallel(g &: Graph, workers: int): Vector<int>:
+if workers < 2 or g.directed: ret EdgeGirths(g) end
+mut girths := Vector {} as Vector<int>
+g.Build()
+FillInt(girths, g.Size(), 0)
+view := g
+out := girths
+blocks := workers * 8
+pool.ParallelFor(
+blocks as i64,
+workers as i64,
+(i: i64):
+size := view.Size() as i64
+total := blocks as i64
+_edge_girth_range(view, out, (size * i / total) as int, (size * (i + 1) / total) as int)
+end
+)
+ret out
+end
+package graph
+const _INCEX_LIMIT := 24
+func _is_prime(x: i64): bool:
+if x < 2: ret false end
+mut d := 2 as i64
+until d * d <= x:
+if x % d == 0: ret false end
+d++
+end
+ret true
+end
+func _prime_below(x: i64): i64:
+mut p := x - 1
+until _is_prime(p) == false: p-- end
+ret p
+end
+func _neighbour_masks(g &: Graph, masks &: Vector<int>): bool:
+FillInt(masks, g.n, 0)
+repeat g.Size() in e:
+u := g.EdgeFrom(e)
+v := g.EdgeTo(e)
+if u == v: ret false end
+masks.Set(u, masks.Get(u) | (1 << v))
+masks.Set(v, masks.Get(v) | (1 << u))
+end
+ret true
+end
+func _independent_counts(n: int, masks: Vector<int>, counts &: Vector<int>):
+counts.Clear()
+counts.Reserve(1 << n)
+counts.Push(1)
+repeat n in v:
+size := 1 << v
+repeat size in s:
+counts.Push(counts.Get(s) + counts.Get(s & ~masks.Get(v)))
+end
+end
+end
+func _parity(x: int): int:
+mut y := x
+mut p := 0
+until y != 0:
+y &= (y - 1)
+p = 1 - p
+end
+ret p
+end
+func _covers_mod(n: int, counts: Vector<int>, k: int, p: i64): i64:
+mut total := 0 as i64
+repeat 1 << n in s:
+base := (counts.Get(s) as i64) % p
+mut term := 1 as i64
+repeat k: term = term * base % p end
+if _parity(s) == (n & 1):
+total = (total + term) % p
+else:
+total = (total + p - term) % p
+end
+end
+ret total
+end
+func _has_cover(n: int, counts: Vector<int>, k: int): bool:
+mut p := 2147483648 as i64
+repeat n * (k + 1) / 30 + 1:
+p = _prime_below(p)
+if _covers_mod(n, counts, k, p) != 0: ret true end
+end
+ret false
+end
+@en "ChromaticNumberInclusionExclusion"
+@fa "عدد رنگی به روش شمول"
+pub func ChromaticNumberInclusionExclusion(g &: Graph): int:
+if g.n == 0: ret 0 end
+if g.n > _INCEX_LIMIT: ret GRAPH_NONE end
+mut masks := Vector {} as Vector<int>
+defer masks.Free()
+if _neighbour_masks(g, masks) == false: ret GRAPH_NONE end
+mut counts := Vector {} as Vector<int>
+defer counts.Free()
+_independent_counts(g.n, masks, counts)
+mut k := 1
+until k < g.n:
+if _has_cover(g.n, counts, k): ret k end
+k++
+end
+ret g.n
+end
+package graph
 import str
 import conv
 func _label(g &: Graph, u: int): str:
@@ -248949,6 +249165,202 @@ pub func TotalWeight(g &: Graph): f64:
 mut s := 0.0
 repeat g.Size() in e: s += g.EdgeWeight(e) end
 ret s
+end
+package graph
+import math
+import rand
+func _rand_key(u: int, v: int, n: int): i64:
+if u < v: ret (u as i64) * (n as i64) + (v as i64) end
+ret (v as i64) * (n as i64) + (u as i64)
+end
+func _shuffle_stubs(stubs &: Vector<int>):
+mut i := stubs.Len() - 1
+until i > 0:
+j := rand.IntN((i + 1) as i64) as int
+t := stubs.Get(i)
+stubs.Set(i, stubs.Get(j))
+stubs.Set(j, t)
+i--
+end
+end
+func _pair_usable(stubs &: Vector<int>, i: int, j: int, n: int, seen &: HashMap<i64, bool>): bool:
+u := stubs.Get(i)
+v := stubs.Get(j)
+if u == v: ret false end
+ret seen.Has(_rand_key(u, v, n)) == false
+end
+func _take_stub(stubs &: Vector<int>, i: int):
+last := stubs.Len() - 1
+stubs.Set(i, stubs.Get(last))
+stubs.Pop()
+end
+func _pair_left(stubs &: Vector<int>, n: int, seen &: HashMap<i64, bool>): bool:
+repeat stubs.Len() in i:
+mut j := i + 1
+until j < stubs.Len():
+if _pair_usable(stubs, i, j, n, seen): ret true end
+j++
+end
+end
+ret false
+end
+func _regular_try(n: int, d: int, g &: Graph): bool:
+mut stubs := Vector {} as Vector<int>
+defer stubs.Free()
+mut seen := HashMap {} as HashMap<i64, bool>
+defer seen.Free()
+repeat n in u:
+repeat d: stubs.Push(u) end
+end
+_shuffle_stubs(stubs)
+mut misses := 0
+until stubs.Len() > 0:
+i := rand.IntN(stubs.Len() as i64) as int
+j := rand.IntN(stubs.Len() as i64) as int
+if i != j and _pair_usable(stubs, i, j, n, seen):
+u := stubs.Get(i)
+v := stubs.Get(j)
+seen.Put(_rand_key(u, v, n), true)
+g.AddEdge(u, v)
+_take_stub(stubs, i > j ? i : j)
+_take_stub(stubs, i > j ? j : i)
+misses = 0
+else:
+misses++
+if misses > 200:
+if _pair_left(stubs, n, seen) == false: ret false end
+misses = 0
+end
+end
+end
+ret true
+end
+func _cell_of(x: f64, cells: int): int:
+c := (x * (cells as f64)) as int
+if c >= cells: ret cells - 1 end
+ret c
+end
+func _near(xs: Vector<f64>, ys: Vector<f64>, u: int, v: int, r2: f64): bool:
+dx := xs.Get(u) - xs.Get(v)
+dy := ys.Get(u) - ys.Get(v)
+ret dx * dx + dy * dy <= r2
+end
+func _rmat_pick(scale: int, a: f64, b: f64, c: f64, u &: int, v &: int):
+u = 0
+v = 0
+repeat scale:
+x := rand.Float()
+u *= 2
+v *= 2
+if x >= a + b + c:
+u++
+v++
+else x >= a + b:
+u++
+else x >= a:
+v++
+end
+end
+end
+@en "RandomRegular"
+@fa "منظم تصادفی"
+pub func RandomRegular(n: int, d: int): Graph:
+if n <= 0 or d < 0 or d >= n: ret New(0, false) end
+if (n * d) % 2 != 0: ret New(0, false) end
+repeat 1000:
+mut g := New(n, false)
+if _regular_try(n, d, g): ret g end
+g.Free()
+end
+ret New(0, false)
+end
+@en "StochasticBlockModel"
+@fa "مدل بلوکی تصادفی"
+pub func StochasticBlockModel(sizes: Vector<int>, inside: f64, between: f64): Graph:
+mut block := Vector {} as Vector<int>
+defer block.Free()
+repeat sizes.Len() in i:
+repeat sizes.Get(i): block.Push(i) end
+end
+n := block.Len()
+mut g := New(n, false)
+repeat n in u:
+mut v := u + 1
+until v < n:
+p := block.Get(u) == block.Get(v) ? inside : between
+if rand.Float() < p: g.AddEdge(u, v) end
+v++
+end
+end
+ret g
+end
+@en "RandomGeometric"
+@fa "هندسی تصادفی"
+pub func RandomGeometric(n: int, radius: f64, xs &: Vector<f64>, ys &: Vector<f64>): Graph:
+xs.Clear()
+ys.Clear()
+mut g := New(n, false)
+if n <= 0: ret g end
+repeat n:
+xs.Push(rand.Float())
+ys.Push(rand.Float())
+end
+if radius <= 0.0: ret g end
+mut cells := 1
+if radius < 1.0: cells = (1.0 / radius) as int end
+limit := math.Sqrt(n as f64) as int + 1
+if cells > limit: cells = limit end
+mut head := Vector {} as Vector<int>
+defer head.Free()
+mut next := Vector {} as Vector<int>
+defer next.Free()
+FillInt(head, cells * cells, GRAPH_NONE)
+FillInt(next, n, GRAPH_NONE)
+repeat n in u:
+cx := _cell_of(xs.Get(u), cells)
+cy := _cell_of(ys.Get(u), cells)
+mut y := cy > 0 ? cy - 1 : 0
+until y <= cy + 1 and y < cells:
+mut x := cx > 0 ? cx - 1 : 0
+until x <= cx + 1 and x < cells:
+mut v := head.Get(y * cells + x)
+until v != GRAPH_NONE:
+if _near(xs, ys, u, v, radius * radius): g.AddEdge(v, u) end
+v = next.Get(v)
+end
+x++
+end
+y++
+end
+next.Set(u, head.Get(cy * cells + cx))
+head.Set(cy * cells + cx, u)
+end
+ret g
+end
+@en "RMAT"
+@fa "آرمت"
+pub func RMAT(scale: int, m: int, a: f64, b: f64, c: f64): Graph:
+if scale < 1 or scale > 30: ret New(0, false) end
+n := 1 << scale
+mut g := New(n, false)
+mut seen := HashMap {} as HashMap<i64, bool>
+defer seen.Free()
+mut u := 0
+mut v := 0
+mut tries := 0 as i64
+limit := (m as i64) * 50 + 1000
+until g.Size() < m and tries < limit:
+tries++
+_rmat_pick(scale, a, b, c, u, v)
+if u != v:
+key := _rand_key(u, v, n)
+if seen.Has(key) == false:
+seen.Put(key, true)
+g.AddEdge(u, v)
+end
+end
+end
+ret g
 end
 package graph
 func _has_negative(g &: Graph): bool:
@@ -380742,9 +381154,7 @@ function str__match_at(hp, hi, np, n) { for (let k = 0; k < n; k++) { if (hp[__s
 str__find_n219
 function str__find_n(s, n, sub, m, from) { let hp = str__bp(s); let np = str__bp(sub); let i = from; while (__sal_o32(i + m) <= n) { if (str__match_at(hp, i, np, m)) { return i; } i = __sal_o32(i + 1); } return (-1); } 15
 str__buf_ensure282
-function str__buf_ensure(b, need) { if ((__sal_o64(need + 1n) <= b[0].cap)) { return; } let c = b[0].cap; if ((c === 0n)) { c = 64n; } while ((c < __sal_o64(need + 1n))) { c = __sal_o64(c * 2n, 2); } b[0].data = mem_MustReallocate(b[0].data, BigInt.asUintN(64, c)); b[0].cap = c; } 20
-str__buf_append_grow301
-function str__buf_append_grow(b, s, n) { if ((n <= 0n)) { return; } (() => { const __a = __sal_o64(b[0].len + n); const __r = str__buf_ensure(b, __a); return __r; })(); mem_Copy(__sal_ptradd(b[0].data, __sal_hn(b[0].len)), __sal_bytes(s), BigInt.asUintN(64, n)); b[0].len = __sal_o64(b[0].len + n); } 11
+function str__buf_ensure(b, need) { if ((__sal_o64(need + 1n) <= b[0].cap)) { return; } let c = b[0].cap; if ((c === 0n)) { c = 64n; } while ((c < __sal_o64(need + 1n))) { c = __sal_o64(c * 2n, 2); } b[0].data = mem_MustReallocate(b[0].data, BigInt.asUintN(64, c)); b[0].cap = c; } 11
 str__bslice69
 function str__bslice(s, start, n) { return str__bsub(s, start, n); } 21
 str__buf_append_range85
@@ -380752,9 +381162,9 @@ function str__buf_append_range(b, s, start, n) { b[0].s += str__bsub(s, start, n
 str_Len45
 function str_Len(s) { return __sal_len(s); } 11
 str_ByteLen49
-function str_ByteLen(s) { return str__blen(s); } 11
-str_ByteSub69
-function str_ByteSub(s, start, n) { return str__bsub(s, start, n); } 10
+function str_ByteLen(s) { return __sal_len(s); } 11
+str_ByteSub70
+function str_ByteSub(s, start, n) { return __sal_bsub(s, start, n); } 10
 str_Concat46
 function str_Concat(a, b) { return (a + b); } 11
 str_Compare121
@@ -380789,7 +381199,9 @@ function str_Replace(s, find, replacement) { return __sal_str(find) === "" ? __s
 str_FromInt46
 function str_FromInt(i) { return String(i); } 13
 str_FromFloat52
-function str_FromFloat(f) { return __sal_fmtf(f); } 14
+function str_FromFloat(f) { return __sal_fmtf(f); } 20
+str__buf_append_grow301
+function str__buf_append_grow(b, s, n) { if ((n <= 0n)) { return; } (() => { const __a = __sal_o64(b[0].len + n); const __r = str__buf_ensure(b, __a); return __r; })(); mem_Copy(__sal_ptradd(b[0].data, __sal_hn(b[0].len)), __sal_bytes(s), BigInt.asUintN(64, n)); b[0].len = __sal_o64(b[0].len + n); } 14
 str__fold_next410
 function str__fold_next(bp, n, i, src, k) { if (src[0] >= 0 && k[0] < unicode_FullFoldLen(src[0])) { let cp = unicode_FullFoldAt(src[0], k[0]); k[0] = __sal_o32(k[0] + 1); return cp; } if (i[0] >= n) { return (-1); } let cur = 0; i[0] = (() => { const __ref = [cur]; const __r = str__decode_at(bp, n, i[0], __ref); cur = __ref[0]; return __r; })(); src[0] = cur; k[0] = 1; return unicode_FullFoldAt(cur, 0); } 13
 str__fold_all382
@@ -389397,8 +389809,8 @@ compress__xx_round179
 function compress__xx_round(acc, inp) { return BigInt.asUintN(64, compress__xx_rotl(BigInt.asUintN(64, acc + BigInt.asUintN(64, inp * compress__XX_P2)), 31) * compress__XX_P1); } 18
 compress__xx_merge162
 function compress__xx_merge(acc, val) { return BigInt.asUintN(64, BigInt.asUintN(64, (acc ^ compress__xx_round(0n, val)) * compress__XX_P1) + compress__XX_P4); } 19
-compress__crc_build352
-function compress__crc_build() { let t = __sal_parr(mem_AllocateZeroed(1024n), 4, 4); let i = 0; while (i < 256) { let c = ((i) >>> 0); let k = 0; while (k < 8) { if (((c & 1) >>> 0) !== 0) { c = ((((c >>> 1) >>> 0) ^ compress__CRC32_POLY) >>> 0); } else { c = ((c >>> 1) >>> 0); } k = __sal_o32(k + 1); } t[i] = c; i = __sal_o32(i + 1); } return t; } 20
+compress__crc_build550
+function compress__crc_build() { let t = __sal_parr(mem_AllocateZeroed(8192n), 4, 4); let c = 1; let at = 128; while (at > 0) { c = ((((c >>> 1) >>> 0) ^ ((Math.imul(((c & 1) >>> 0), compress__CRC32_POLY)) >>> 0)) >>> 0); let from = 0; while (from < 256) { t[__sal_o32(at + from)] = ((c ^ t[from]) >>> 0); from = __sal_o32(from + __sal_o32(at * 2, 2)); } at = ((Math.trunc(at / 2)) | 0); } for (let i = 256; i <= 2047; i++) { let last = t[__sal_o32(i - 256, 1)]; t[i] = ((((last >>> 8) >>> 0) ^ t[((((last & 255) >>> 0)) | 0)]) >>> 0); } return t; } 20
 compress_CRC32Update312
 function compress_CRC32Update(state, p, n) { let bp = p; let t = compress__crc_table; let crc = ((state ^ 4294967295) >>> 0); let i = 0; while (i < n) { crc = ((t[((((((crc ^ ((bp[i]) >>> 0)) >>> 0) & 255) >>> 0)) | 0)] ^ ((crc >>> 8) >>> 0)) >>> 0); i = __sal_o32(i + 1); } return ((crc ^ 4294967295) >>> 0); } 14
 compress_CRC3272
@@ -427476,6 +427888,7 @@ ret _matan(x as f64) as f32
 end
 end
 package libc
+import cpu.lanes
 const HDR := 16
 const CLASSES := 96
 const BIG_CLASS := 127
@@ -427995,6 +428408,70 @@ func _bytes_below(marks: i64): i64:
 low := (marks & -marks) as u64
 ret (((low >> 7) * (0x0001020304050607 as u64)) >> 56) as i64
 end
+func _follows(at: i64, n: u8*): bool:
+h := at as u8*
+mut j := 0 as i64
+until n[j] != 0 and h[j] == n[j]:
+j++
+end
+ret n[j] == 0
+end
+if SALAM_ARCH_X64:
+inline func _sixteen(c: int): u128:
+w := ((c & 255) as u64) * (0x0101010101010101 as u64)
+ret lanes.Join(w, w)
+end
+inline func _first_bit(m: int): i64:
+at := ((m & -m) * 0x09AF >> 12) & 15
+ret (((0xcd7ea84fb6935210 as u64) >> ((at * 4) as u64)) & 15) as i64
+end
+func _find_byte(from: i64, c: int, len: i64): i64:
+want := _sixteen(c)
+mut p := from & -16
+mut m := lanes.Mask8(lanes.Eq8(lanes.Load(p as void*, 0), want)) & (-1 << ((from & 15) as int))
+until m == 0:
+p += 16
+if p - from >= len: ret 0 end
+m = lanes.Mask8(lanes.Eq8(lanes.Load(p as void*, 0), want))
+end
+at := p + _first_bit(m)
+ret at - from < len ? at : 0
+end
+func _find_end(a: i64): u64:
+mut p := a & -16
+mut m := lanes.Mask8(lanes.Eq8(lanes.Load(p as void*, 0), 0 as u128)) & (-1 << ((a & 15) as int))
+until m == 0:
+p += 16
+m = lanes.Mask8(lanes.Eq8(lanes.Load(p as void*, 0), 0 as u128))
+end
+ret (p + _first_bit(m) - a) as u64
+end
+func _find_text(h: i64, n: u8*): i64:
+first := _sixteen(n[0] as int)
+second := _sixteen(n[1] as int)
+mut p := h & -16
+mut live := -1 << ((h & 15) as int)
+mut carry := 0
+until true:
+x := lanes.Load(p as void*, 0)
+heads := lanes.Mask8(lanes.Eq8(x, first)) & live
+ends := lanes.Mask8(lanes.Eq8(x, 0 as u128)) & live
+mut m := ((heads << 1) | carry) & lanes.Mask8(lanes.Eq8(x, second))
+if (m | ends) != 0:
+if ends != 0: m &= (ends & -ends) - 1 end
+until m != 0:
+at := p + _first_bit(m) - 1
+if _follows(at, n): ret at end
+m &= m - 1
+end
+if ends != 0: ret 0 end
+end
+carry = heads >> 15
+live = -1
+p += 16
+end
+end
+end
 noinline func _strlen_blocks(a: i64, from: i64): u64:
 mut p := from
 mut w := _peek(p)
@@ -428011,6 +428488,12 @@ m = _zero_marks(v)
 end
 ret (p - a + _bytes_below(m)) as u64
 end
+noinline func _long_end(a: i64): u64:
+if SALAM_ARCH_X64:
+if lanes.Lowered(): ret (_find_end((a + 16) & -16) as i64 + ((a + 16) & -16) - a) as u64 end
+end
+ret _strlen_blocks(a, (a + 16) & -16)
+end
 noinline func _strlen_head(a: i64): u64:
 mut p := a & -8
 mut m := _zero_marks(_peek(p) | (((1 as i64) << ((a & 7) * 8)) - 1))
@@ -428022,14 +428505,6 @@ if m != 0: ret (p - a + _bytes_below(m)) as u64 end
 p += 8
 end
 ret _strlen_blocks(a, p)
-end
-func _follows(at: i64, n: u8*): bool:
-h := at as u8*
-mut j := 0 as i64
-until n[j] != 0 and h[j] == n[j]:
-j++
-end
-ret n[j] == 0
 end
 func _spread(c: int): i64: ret ((c & 255) as i64) * 0x0101010101010101 end
 export:
@@ -428156,6 +428631,9 @@ from := s as i64
 most := (1 as u64) << 62
 len := (n < most ? n : most) as i64
 if len == 0: ret null end
+if SALAM_ARCH_X64:
+if lanes.Lowered(): ret _find_byte(from, c, len) as void* end
+end
 want := _spread(c)
 mut p := from & -8
 mut live := (-1 as i64) << ((from & 7) * 8)
@@ -428179,7 +428657,7 @@ mut m := _zero_marks(_peek(a))
 if m == 0:
 skip = 8
 m = _zero_marks(_peek(a + 8))
-if m == 0: ret _strlen_blocks(a, (a + 16) & -16) end
+if m == 0: ret _long_end(a) end
 end
 ret (skip + _bytes_below(m)) as u64
 end
@@ -428269,6 +428747,9 @@ end
 func strstr(h: u8*, n: u8*): u8*:
 if n[0] == 0: ret h end
 if n[1] == 0: ret strchr(h, n[0] as int) end
+if SALAM_ARCH_X64:
+if lanes.Lowered(): ret _find_text(h as i64, n) as u8* end
+end
 first := _spread(n[0] as int)
 second := _spread(n[1] as int)
 from := h as i64
@@ -665936,10 +666417,10 @@ package str
 pub inline pure func Len(s: str): int: ret s.Len() end
 @en "ByteLen"
 @fa "طول بایتی"
-pub inline pure func ByteLen(s: str): int: ret _blen(s) end
+pub inline pure func ByteLen(s: str): int: ret s.Len() end
 @en "ByteSub"
 @fa "زیررشته بایتی"
-pub inline func ByteSub(s: str, start: int, n: int): str: ret _bsub(s, start, n) end
+pub inline func ByteSub(s: str, start: int, n: int): str: ret s.Substr(start, n) end
 @en "Concat"
 @fa "پیوست"
 pub inline pure func Concat(a: str, b: str): str: ret a.Concat(b) end
@@ -666091,6 +666572,12 @@ package str
 @fa "سازنده"
 pub func NewBuilder(): StringBuilder:
 ret StringBuilder { data = null, len = 0, cap = 0 }
+end
+pub noinline func _buf_append_grow(b &: StringBuilder, s: str, n: i64):
+if n <= 0: ret end
+_buf_ensure(b, b.len + n)
+mem.Copy(((b.data as i64) + b.len) as void*, s as void*, n as u64)
+b.len += n
 end
 @en "BufAppend"
 @fa "افزودن به بافر"
@@ -667110,12 +667597,6 @@ if c == 0: c = 64 end
 until c < need + 1: c *= 2 end
 b.data = mem.MustReallocate(b.data, c as u64)
 b.cap = c
-end
-noinline func _buf_append_grow(b &: StringBuilder, s: str, n: i64):
-if n <= 0: ret end
-_buf_ensure(b, b.len + n)
-mem.Copy(((b.data as i64) + b.len) as void*, s as void*, n as u64)
-b.len += n
 end
 if SALAM_JS:
 func _bslice(s: str, start: int, n: int): str: ret _bsub(s, start, n) end

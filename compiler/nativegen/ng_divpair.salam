@@ -1,0 +1,302 @@
+package nativegen
+
+const DP_REACH := 160
+const DP_MOVES := 28
+const DP_PAIRS := 64
+
+pub struct DivPairs:
+    pub slp: Slp = Slp {}
+    pub pos: Vector<int> = Vector {}
+    pub hit: Vector<bool> = Vector {}
+    pub moves: Vector<int> = Vector {}
+    pub pa: Vector<int> = Vector {}
+    pub pb: Vector<int> = Vector {}
+    pub pv: Vector<int> = Vector {}
+    pub ka: Vector<int> = Vector {}
+    pub kv: Vector<int> = Vector {}
+    pub at_i: int = -1
+    pub after: int = -1
+end
+
+func dp_number(g &: Ng, d &: DivPairs, b: int):
+    until d.pos.Len() < g.i_op.Len():
+        d.pos.Push(-1)
+        d.hit.Push(false)
+    end
+    mut n := 0
+    mut i := g.b_first[b]
+    until i >= 0:
+        d.pos[i] = n
+        n++
+        i = g.i_next[i]
+    end
+end
+
+func dp_pure(op: int): bool:
+    ret gvn_pure(op) or op == OP_VEXTL or op == OP_VPAIR
+end
+
+func dp_load_free(g &: Ng, d &: DivPairs, ld: int): bool:
+    if (g.i_f[ld] & (IF_VOLATILE | IF_ATOMIC)) != 0:
+        ret false
+    end
+    mut i := d.at_i
+    until i >= 0 and i != ld:
+        op := g.i_op[i]
+        mem := op == OP_STORE or op == OP_LOAD
+        if mem and (g.i_f[i] & (IF_VOLATILE | IF_ATOMIC)) != 0:
+            ret false
+        end
+        if op == OP_STORE and not slp_apart(g, d.slp, ld, i):
+            ret false
+        end
+        if not mem and not dp_pure(op) and not (op >= OP_SDIV and op <= OP_UREM):
+            ret false
+        end
+        i = g.i_next[i]
+    end
+    ret i == ld
+end
+
+func dp_reach(g &: Ng, d &: DivPairs, b: int, v0: int): bool:
+    v := resolve(g, v0)
+    if v < 0 or g.v_kind[v] != VK_INS:
+        ret true
+    end
+    i := g.v_def[v]
+    if g.i_blk[i] != b or d.pos[i] < d.pos[d.at_i]:
+        ret true
+    end
+    if i == d.at_i:
+        ret false
+    end
+    if d.hit[i]:
+        ret true
+    end
+    op := g.i_op[i]
+    if d.moves.Len() >= DP_MOVES:
+        ret false
+    end
+    if op == OP_LOAD:
+        if not dp_load_free(g, d, i):
+            ret false
+        end
+    else not dp_pure(op):
+        ret false
+    end
+    d.hit[i] = true
+    d.moves.Push(i)
+    m := val_mask(op)
+    if (m & 1) != 0 and not dp_reach(g, d, b, g.i_a[i]): ret false end
+    if (m & 2) != 0 and not dp_reach(g, d, b, g.i_b[i]): ret false end
+    ret (m & 4) == 0 or dp_reach(g, d, b, g.i_c[i])
+end
+
+func dp_lane(g &: Ng, v: int, lane: int): int:
+    if v < 0 or g.v_kind[v] != VK_INS:
+        ret -1
+    end
+    i := g.v_def[v]
+    if g.i_op[i] != OP_VEXTL or g.i_x[i] != lane or g.v_ty[g.i_a[i]] != T_V2F64:
+        ret -1
+    end
+    ret resolve(g, g.i_a[i])
+end
+
+func dp_ready(g &: Ng, d &: DivPairs, a: int, b: int): int:
+    lo := dp_lane(g, a, 0)
+    if lo >= 0 and lo == dp_lane(g, b, 1):
+        ret lo
+    end
+    repeat d.pa.Len() in k:
+        if d.pa[k] == a and d.pb[k] == b:
+            i := g.v_def[d.pv[k]]
+            if i >= d.pos.Len() or d.hit[i] or d.pos[i] < d.pos[d.at_i]:
+                ret d.pv[k]
+            end
+        end
+    end
+    ret -1
+end
+
+func dp_put(g &: Ng, d &: DivPairs, op: int, a: int, b: int): int:
+    i := ins_new(g, op, T_V2F64)
+    g.i_a[i] = a
+    g.i_b[i] = b
+    r := new_res(g, i)
+    ins_before(g, d.at_i, i)
+    ret r
+end
+
+func dp_const(g &: Ng, d &: DivPairs, v: int): int:
+    repeat d.ka.Len() in k:
+        if g.v_i[d.ka[k]] == g.v_i[v]:
+            ret d.kv[k]
+        end
+    end
+    mut top := g.b_first[0]
+    until top >= 0 and (g.i_op[top] == OP_PHI or g.i_op[top] == OP_ALLOCA):
+        top = g.i_next[top]
+    end
+    i := ins_new(g, OP_VBCAST, T_V2F64)
+    g.i_a[i] = v
+    r := new_res(g, i)
+    ins_before(g, top, i)
+    d.ka.Push(v)
+    d.kv.Push(r)
+    ret r
+end
+
+func dp_vec(g &: Ng, d &: DivPairs, a0: int, b0: int): int:
+    a := resolve(g, a0)
+    b := resolve(g, b0)
+    got := dp_ready(g, d, a, b)
+    if got >= 0:
+        ret got
+    end
+    mut r := -1
+    if a == b and g.v_kind[a] == VK_FLT:
+        r = dp_const(g, d, a)
+    else a == b:
+        r = dp_put(g, d, OP_VBCAST, a, -1)
+    else:
+        da := lane_def(g, a)
+        db := lane_def(g, b)
+        if da >= 0 and db >= 0 and g.i_op[da] == OP_FMUL and g.i_op[db] == OP_FMUL and
+            g.v_uses[a] == 1 and g.v_uses[b] == 1:
+            xa := resolve(g, g.i_a[da])
+            ya := resolve(g, g.i_b[da])
+            xb := resolve(g, g.i_a[db])
+            yb := resolve(g, g.i_b[db])
+            if dp_ready(g, d, xa, xb) >= 0 or dp_ready(g, d, ya, yb) >= 0:
+                vx := dp_vec(g, d, xa, xb)
+                vy := dp_vec(g, d, ya, yb)
+                r = dp_put(g, d, OP_FMUL, vx, vy)
+            end
+        end
+        if r < 0:
+            r = dp_put(g, d, OP_VPAIR, a, b)
+        end
+    end
+    if a == b:
+        ret r
+    end
+    d.pa.Push(a)
+    d.pb.Push(b)
+    d.pv.Push(r)
+    ret r
+end
+
+func dp_split(g &: Ng, d &: DivPairs, vec: int, lane: int, i: int):
+    x := ins_new(g, OP_VEXTL, T_F64)
+    g.i_a[x] = vec
+    g.i_x[x] = lane
+    r := new_res(g, x)
+    ins_before(g, d.at_i, x)
+    repl_grow(g)
+    g.v_repl[g.i_res[i]] = r
+end
+
+func dp_try(g &: Ng, d &: DivPairs, b: int, i: int, j: int): bool:
+    each h in d.moves:
+        d.hit[h] = false
+    end
+    d.moves.Clear()
+    d.at_i = i
+    op := g.i_op[i]
+    if not dp_reach(g, d, b, g.i_a[j]) or (op == OP_FDIV and not dp_reach(g, d, b, g.i_b[j])):
+        ret false
+    end
+    mut k := g.i_next[i]
+    until k >= 0 and k != j:
+        nx := g.i_next[k]
+        if d.hit[k]:
+            keep := g.i_op[k]
+            ins_unlink(g, k)
+            g.i_op[k] = keep
+            ins_before(g, i, k)
+        end
+        k = nx
+    end
+    va := dp_vec(g, d, g.i_a[i], g.i_a[j])
+    vb := op == OP_FDIV ? dp_vec(g, d, g.i_b[i], g.i_b[j]) : -1
+    v := dp_put(g, d, op, va, vb)
+    dv_taint(g, i)
+    dv_taint(g, j)
+    dp_split(g, d, v, 0, i)
+    dp_split(g, d, v, 1, j)
+    d.after = g.i_next[i] == j ? g.i_next[j] : g.i_next[i]
+    ins_unlink(g, i)
+    ins_unlink(g, j)
+    dp_number(g, d, b)
+    ret true
+end
+
+func dp_block(g &: Ng, d &: DivPairs, b: int, op: int, left: int): int:
+    mut made := 0
+    mut i := g.b_first[b]
+    until i >= 0 and made < left:
+        mut nx := g.i_next[i]
+        if g.i_op[i] == op and g.i_ty[i] == T_F64:
+            mut j := nx
+            mut n := 0
+            mut found := false
+            until j >= 0 and n < DP_REACH and not found:
+                jn := g.i_next[j]
+                if g.i_op[j] == op and g.i_ty[j] == T_F64 and dp_try(g, d, b, i, j):
+                    found = true
+                end
+                j = jn
+                n++
+            end
+            if found:
+                made++
+                nx = d.after
+            end
+        end
+        i = nx
+    end
+    ret made
+end
+
+func div_pairs(g &: Ng):
+    if g.off_divpair or g.arch != NG_ARCH_X64:
+        ret
+    end
+    mut d := DivPairs {}
+    mut made := 0
+    repl_grow(g)
+    count_uses(g)
+    each b in g.b_rpo:
+        mut roots := 0
+        mut divs := 0
+        mut i := g.b_first[b]
+        until i >= 0:
+            if g.i_ty[i] == T_F64 and g.i_op[i] == OP_FSQRT: roots++ end
+            if g.i_ty[i] == T_F64 and g.i_op[i] == OP_FDIV: divs++ end
+            i = g.i_next[i]
+        end
+        if roots < 2 and divs < 2:
+            continue
+        end
+        dp_number(g, d, b)
+        d.pa.Clear()
+        d.pb.Clear()
+        d.pv.Clear()
+        if roots > 1: made += dp_block(g, d, b, OP_FSQRT, DP_PAIRS - made) end
+        if divs > 1: made += dp_block(g, d, b, OP_FDIV, DP_PAIRS - made) end
+    end
+    if made > 0:
+        remap_all(g)
+        dce(g)
+    end
+    d.slp.ord.Free()
+    d.pos.Free()
+    d.hit.Free()
+    d.moves.Free()
+    d.pa.Free()
+    d.pb.Free()
+    d.pv.Free()
+    d.ka.Free()
+    d.kv.Free()
+end

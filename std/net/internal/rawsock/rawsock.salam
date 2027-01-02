@@ -1099,6 +1099,28 @@ else:
     end
 end
 
+if SALAM_OS_WINDOWS:
+    func _connect_within(sock: Socket, sa: void*, alen: int, millis: int): bool:
+        deadline := sync.NowMs() + millis as i64
+        mut waiting := Vector {} as Vector<i64>
+        defer waiting.Free()
+        waiting.Push(sock.fd)
+        SetNonBlocking(sock, true)
+        mut state := _start_connect(sock.fd, sa, alen)
+        until state == 0:
+            left := (deadline - sync.NowMs()) as int
+            if left <= 0: break end
+            mut ready := Vector {} as Vector<int>
+            _wait_writable(waiting, left, ready)
+            failed := _sock_error(sock.fd) != 0
+            if failed or ready.Get(0) != 0: state = failed or (ready.Get(0) & 16) == 0 ? -1 : 1 end
+            ready.Free()
+        end
+        SetNonBlocking(sock, false)
+        ret state > 0
+    end
+end
+
 func _race_connect(
     addrs &: Vector<i64>,
     lens &: Vector<int>,
@@ -1384,7 +1406,11 @@ pub func ConnectUnixTimeout(path: str, millis: int): Socket:
     if millis > 0: SetTimeout(sock, millis) end
     mut failed := false
     if SALAM_OS_WINDOWS:
-        failed = connect(_sk(sock.fd), address as void*, length) != 0
+        if millis > 0:
+            failed = not _connect_within(sock, address as void*, length, millis)
+        else:
+            failed = connect(_sk(sock.fd), address as void*, length) != 0
+        end
     else:
         failed = connect(sock.fd as int, address as void*, length) != 0
     end

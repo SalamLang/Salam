@@ -15,6 +15,7 @@ package collections
 
 const _LENT := 268435456
 const _LARGE := 16384
+const _ONES := 72340172838076673 as u64
 const _MIX := 858448065066315341 as u64
 
 @en "HashMap"
@@ -40,40 +41,30 @@ pub struct HashMap<K, V>:
     @fa "خانه‌های استفاده‌شده"
     pub used: int = 0
     zbuf: V* = null
+    mixed: bool = false
 
     pub func _hash(k: K): u64:
-        if size(K) < size(void*):
-            ret hash(k)
-        else:
-            ret hash(k) * _MIX
-        end
+        h := hash(k)
+        if size(K) < size(void*) and this.mixed: ret (h * _MIX) >> (32 as u64) end
+        ret h
     end
 
-    pub func _slot(h: u64, mask: int): int:
-        if size(K) < size(void*):
-            ret (h as int) & mask
-        else:
-            ret (((h >> (32 as u64)) * ((mask as u64) + 1)) >> (32 as u64)) as int
-        end
+    pub func _step(h: u64, mask: int): int:
+        if size(K) < size(void*): ret 1 end
+        ret ((((h >> (32 as u64)) + (h >> (48 as u64))) as int) & mask) | 1
     end
 
     pub func _tag(h: u64): i8:
         if size(K) < size(void*):
             ret 1
         else:
-            ret ((h >> (32 as u64)) | (1 as u64)) as i8
+            ret ((h >> (56 as u64)) | (1 as u64)) as i8
         end
     end
 
-    pub func _full(n: i64, cap: i64): bool:
-        if size(K) < size(void*):
-            ret n * 5 >= cap * 3
-        else:
-            ret n * 5 >= cap * 4
-        end
-    end
+    pub func _full(n: i64, cap: i64): bool: ret n * 5 >= cap * 3 end
 
-    pub func _bytes(cap: int): u64: ret (cap as u64) * (size(K) < size(void*) ? 1 as u64 : 6 as u64) end
+    pub func _bytes(cap: int): u64: ret (cap as u64) * (size(K) < size(void*) ? 1 as u64 : 2 as u64) end
 
     pub func _tags(cap: int): i8*:
         if size(K) < size(void*):
@@ -83,24 +74,25 @@ pub struct HashMap<K, V>:
         end
     end
 
-    pub func _marks(cap: int): u32*:
-        ret ((this.state as i64) + (cap as i64) * 2) as u32*
-    end
-
     pub func _find(k: K): int:
         mask := this.mask
         h := this._hash(k)
+        mut idx := (h as int) & mask
+        step := this._step(h, mask)
         tag := this._tag(h)
-        mut idx := this._slot(h, mask)
         kp := this.keys
         tags := this._tags(this.cap)
-        mut st := tags[idx]
-        until st != (0 as i8):
-            if st == tag and kp[idx] == k: ret idx end
-            idx = (idx + 1) & mask
-            st = tags[idx]
+        go := true
+        until go:
+            st := tags[idx]
+            if st == tag:
+                if kp[idx] == k: ret idx end
+            else st == (0 as i8):
+                ret this._nan_slot(k)
+            end
+            idx = (idx + step) & mask
         end
-        ret this._nan_slot(k)
+        ret -1
     end
 
     pub func _nan_slot(k: K): int:
@@ -118,31 +110,26 @@ pub struct HashMap<K, V>:
     end
 
     pub func _resize(newcap: int):
-        ok := this.keys
-        ov := this.vals
-        os := this.state
-        if this.cap >= _LARGE and this.used < _LENT and newcap >= this.cap:
-            this._spread(newcap)
+        mut far := 0 as i64
+        if size(K) < size(void*) and this.cap >= _LARGE and this.used < _LENT and newcap >= this.cap:
+            far = this._spread(newcap)
         else:
-            this._move_out(newcap)
-            if this.used < _LENT:
-                mem.Free(ok as void*)
-                mem.Free(ov as void*)
-                mem.Free(os as void*)
-            else:
-                this.zbuf = null
-            end
+            far = this._move_out(newcap)
         end
         this.cap = newcap
         this.mask = newcap - 1
         this.used = this.count
+        if size(K) < size(void*) and not this.mixed and far > (this.count as i64) * 8:
+            this.mixed = true
+            this._resize(newcap)
+        end
     end
 
-    pub func _move_out(newcap: int):
+    pub func _move_out(newcap: int): i64:
         ok := this.keys
         ov := this.vals
         os := this.state
-        om := this._marks(this.cap)
+        old := this._tags(this.cap)
         nk := mem.MustAllocate((newcap as u64) * size(K)) as K*
         nv := mem.MustAllocate((newcap as u64) * size(V)) as V*
         ns := mem.MustAllocateZeroed(this._bytes(newcap)) as i8*
@@ -150,25 +137,35 @@ pub struct HashMap<K, V>:
         this.vals = nv
         this.state = ns
         tags := this._tags(newcap)
-        marks := this._marks(newcap)
         mask := newcap - 1
+        mut far := 0 as i64
         repeat this.cap in i:
             if os[i] == (1 as i8):
-                mut h := 0 as u64
-                if size(K) < size(void*):
-                    h = this._hash(ok[i])
-                else:
-                    h = (om[i] as u64) << (32 as u64)
+                h := this._hash(ok[i])
+                mut idx := (h as int) & mask
+                if tags[idx] != (0 as i8):
+                    step := this._step(h, mask)
+                    until tags[idx] != (0 as i8):
+                        idx = (idx + step) & mask
+                        far++
+                    end
                 end
-                mut idx := this._slot(h, mask)
-                until tags[idx] != (0 as i8): idx = (idx + 1) & mask end
-                tags[idx] = this._tag(h)
                 ns[idx] = 1 as i8
+                if size(K) >= size(void*):
+                    tags[idx] = old[i]
+                end
                 nk[idx] = ok[i]
                 nv[idx] = ov[i]
-                if size(K) >= size(void*): marks[idx] = (h >> (32 as u64)) as u32 end
             end
         end
+        if this.used < _LENT:
+            mem.Free(ok as void*)
+            mem.Free(ov as void*)
+            mem.Free(os as void*)
+        else:
+            this.zbuf = null
+        end
+        ret far
     end
 
     pub func _stretch(newcap: int):
@@ -176,62 +173,46 @@ pub struct HashMap<K, V>:
         this.keys = mem.MustReallocate(this.keys as void*, (newcap as u64) * size(K)) as K*
         this.vals = mem.MustReallocate(this.vals as void*, (newcap as u64) * size(V)) as V*
         this.state = mem.MustReallocate(this.state as void*, this._bytes(newcap)) as i8*
-        if size(K) >= size(void*):
-            _m := mem.MemMove(this._marks(newcap) as void*, this._marks(oc) as void*, (oc as u64) * 4)
-            _t := mem.MemMove(this._tags(newcap) as void*, this._tags(oc) as void*, oc as u64)
-        end
-        tags := this._tags(newcap)
-        mem.Set(((tags as void*) as i64 + (oc as i64)) as void*, 0, (newcap - oc) as u64)
+        mem.Set(((this.state as i64) + (oc as i64)) as void*, 0, (newcap - oc) as u64)
     end
 
-    pub func _spread(newcap: int):
+    pub func _spread(newcap: int): i64:
         oc := this.cap
         if newcap != oc: this._stretch(newcap) end
         kp := this.keys
         vp := this.vals
         stp := this.state
-        tags := this._tags(newcap)
-        marks := this._marks(newcap)
         mask := newcap - 1
-        repeat oc in i: tags[i] = (tags[i] & (1 as i8)) * (4 as i8) end
+        words := (stp as void*) as u64*
+        repeat oc / 8 in w: words[w] = (words[w] & _ONES) << (2 as u64) end
+        mut far := 0 as i64
         mut i := oc - 1
         until i >= 0:
-            if tags[i] == (4 as i8):
-                tags[i] = 0 as i8
+            if stp[i] == (4 as i8):
+                stp[i] = 0 as i8
                 mut k := kp[i]
                 mut v := vp[i]
-                mut mark := 0 as u32
-                if size(K) >= size(void*): mark = marks[i] end
                 mut moving := true
                 until moving:
-                    mut h := 0 as u64
-                    if size(K) < size(void*):
-                        h = this._hash(k)
-                    else:
-                        h = (mark as u64) << (32 as u64)
+                    h := this._hash(k)
+                    mut idx := (h as int) & mask
+                    until stp[idx] == (1 as i8):
+                        idx = (idx + 1) & mask
+                        far++
                     end
-                    mut idx := this._slot(h, mask)
-                    until (tags[idx] & (1 as i8)) != (0 as i8): idx = (idx + 1) & mask end
-                    moving = tags[idx] != (0 as i8)
+                    moving = stp[idx] != (0 as i8)
                     nk := kp[idx]
                     nv := vp[idx]
-                    tags[idx] = this._tag(h)
+                    stp[idx] = 1 as i8
                     kp[idx] = k
                     vp[idx] = v
                     k = nk
                     v = nv
-                    if size(K) >= size(void*):
-                        nm := marks[idx]
-                        marks[idx] = mark
-                        mark = nm
-                    end
                 end
             end
             i--
         end
-        if size(K) >= size(void*):
-            repeat newcap in j: stp[j] = tags[j] & (1 as i8) end
-        end
+        ret far
     end
 
     pub func _lend(): i64:
@@ -240,18 +221,23 @@ pub struct HashMap<K, V>:
         ret (this.zbuf as void*) as i64
     end
 
+    pub noinline func _grow():
+        mut need := (this.count as i64) + 1
+        if this.used < _LENT and this.used > this.count: need += need / 16 end
+        mut nc := 16
+        until this._full(need, nc as i64): nc *= 2 end
+        this._resize(nc)
+    end
+
     pub func _place(k: K): int:
         if this.cap == 0 or this._full((this.used as i64) + 1, this.cap as i64):
-            mut need := (this.count as i64) + 1
-            if this.used < _LENT and this.used > this.count: need += need / 16 end
-            mut nc := 16
-            until this._full(need, nc as i64): nc *= 2 end
-            this._resize(nc)
+            this._grow()
         end
         mask := this.mask
         h := this._hash(k)
         tag := this._tag(h)
-        mut idx := this._slot(h, mask)
+        mut idx := (h as int) & mask
+        step := this._step(h, mask)
         mut free := -1
         kp := this.keys
         tags := this._tags(this.cap)
@@ -260,9 +246,9 @@ pub struct HashMap<K, V>:
             if st == tag:
                 if kp[idx] == k: ret idx end
             else:
-                if st == (2 as i8) and free < 0: free = idx end
+                if (size(K) < size(void*) or st == (2 as i8)) and free < 0: free = idx end
             end
-            idx = (idx + 1) & mask
+            idx = (idx + step) & mask
             st = tags[idx]
         end
         n := this._nan_slot(k)
@@ -278,8 +264,6 @@ pub struct HashMap<K, V>:
         if size(K) >= size(void*):
             stp := this.state
             stp[idx] = 1 as i8
-            marks := this._marks(this.cap)
-            marks[idx] = (h >> (32 as u64)) as u32
         end
         ret idx
     end
@@ -353,7 +337,7 @@ pub struct HashMap<K, V>:
         tags := this._tags(this.cap)
         stp[idx] = 2 as i8
         tags[idx] = 2 as i8
-        if tags[(idx + 1) & mask] == (0 as i8):
+        if size(K) < size(void*) and tags[(idx + 1) & mask] == (0 as i8):
             mut at := idx
             until tags[at] == (2 as i8):
                 tags[at] = 0 as i8
@@ -407,6 +391,7 @@ pub struct HashMap<K, V>:
         this.mask = 0
         this.count = 0
         this.used = 0
+        this.mixed = false
     end
 
     // FreeAll() frees every occupied key and value and then the arrays.

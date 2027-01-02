@@ -2612,6 +2612,9 @@ ones that feed or come from a lane operation in a vector register instead.
   takes no lane operation at all, because they would then run before the test.
 - `sha256rnds2` reads its third operand from `xmm0`, so that operand is copied
   there right before it. `cpuid` writes `rbx`, which is saved around it.
+- `FirstBit` is `mov dst, 64` and `tzcnt dst, src`. A processor without `tzcnt`
+  reads the same bytes as `bsf`, which leaves `dst` alone when the source is 0,
+  so both give 64 there.
 - A count that is not a constant calls the Salam body, as the instruction takes
   it as an immediate.
 

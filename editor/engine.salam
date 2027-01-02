@@ -1,0 +1,271 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+// The compiler, built for WebAssembly: once in the page and once in a worker,
+// where programs run without holding up typing.
+package engine
+
+include page_parts "page_parts.salam"
+include build_info "build_info.salam"
+
+extern:
+    func salam_js_create(tag: str): i64
+    func salam_js_body(): i64
+    func salam_js_window(): i64
+    func salam_js_append(parent: i64, child: i64)
+    func salam_js_set_attr(el: i64, name: str, value: str)
+    func salam_js_on(el: i64, event: str, handler: func ())
+    func salam_js_on_e(el: i64, event: str, handler: func (i64))
+    func salam_js_set_timeout(handler: func (), ms: i64): i64
+    func salam_js_get_prop(obj: i64, name: str): i64
+    func salam_js_get_num(obj: i64, name: str): f64
+    func salam_js_get_str(obj: i64, name: str): str
+    func salam_js_get_bool(obj: i64, name: str): bool
+    func salam_js_set_prop(obj: i64, name: str, value: str)
+    func salam_js_set_prop(obj: i64, name: str, value: f64)
+    func salam_js_set_prop(obj: i64, name: str, value: bool)
+    func salam_js_set_prop(obj: i64, name: str, value: i64)
+    func salam_js_set_prop(obj: i64, name: str, value: func ())
+    func salam_js_call(obj: i64, method: str): i64
+    func salam_js_call(obj: i64, method: str, a: str): i64
+    func salam_js_call(obj: i64, method: str, a: str, b: str): i64
+    func salam_js_call(obj: i64, method: str, a: f64): i64
+    func salam_js_call(obj: i64, method: str, a: i64): i64
+    func salam_js_call(obj: i64, method: str, a: str, b: str, c: str[2]): func (str, str) str
+    func salam_js_global(name: str): func () i64
+    func salam_js_is_nullish(value: i64): bool
+    func salam_js_new(ctor: func () i64, url: str): i64
+end
+
+mut g_module := 0 as i64
+mut g_worker := 0 as i64
+mut g_turn := 0
+mut g_written := Vector {} as Vector<str>
+mut run_app := (_a: str, _b: str): ret "" end
+mut build_layout := (_a: str, _b: str): ret "" end
+mut syntax_ok := (_a: str, _b: str): ret "" end
+mut translate := (_a: str, _b: str): ret "" end
+mut format_code := (_a: str, _b: str): ret "" end
+mut find_fixes := (_a: str, _b: str): ret "" end
+mut set_stdin := (_a: str, _b: str): ret "" end
+
+// Outputs holds what one build gave, for every tab of the result.
+pub struct Outputs:
+    pub run: str = ""
+    pub html: str = ""
+    pub css: str = ""
+    pub js: str = ""
+    pub failed: bool = false
+    pub parse_us: int = -1
+    pub exec_us: int = -1
+    pub heap_kb: int = -1
+end
+
+// Job is one program to build in the worker.
+pub struct Job:
+    pub id: int = 0
+    pub src: str = ""
+    pub lang: str = ""
+    pub mode: str = ""
+    pub stdin: str = ""
+    pub live: str = ""
+    pub prime: bool = false
+    pub names: Vector<str> = Vector {}
+    pub texts: Vector<str> = Vector {}
+end
+
+// Reply is one message from the worker.
+pub struct Reply:
+    pub kind: str = ""
+    pub id: int = 0
+    pub key: str = ""
+    pub out: str = ""
+    pub failed: bool = false
+    pub parse_us: int = -1
+    pub exec_us: int = -1
+    pub heap_kb: int = -1
+end
+
+func object(): i64:
+    make := salam_js_global("Object")
+    ret make()
+end
+
+func wrap(name: str): func (str, str) str:
+    ret salam_js_call(g_module, "cwrap", name, "string", ["string", "string"])
+end
+
+func number(name: str): int: ret salam_js_call(g_module, name) as int end
+
+func on_ready(ready: func ()):
+    run_app = wrap("salam_web_run_app")
+    build_layout = wrap("salam_web_build_layout")
+    syntax_ok = wrap("salam_web_syntax_ok")
+    translate = wrap("salam_web_translate")
+    format_code = wrap("salam_web_format")
+    find_fixes = wrap("salam_web_fixes")
+    set_stdin = wrap("salam_web_set_stdin")
+    ready()
+end
+
+func write_files(names: Vector<str>, bodies: Vector<str>):
+    fs := salam_js_get_prop(g_module, "FS")
+    each name in g_written:
+        _u := salam_js_call(fs, "unlink", "/" + name)
+    end
+    g_written = Vector {} as Vector<str>
+    each i, name in names:
+        _w := salam_js_call(fs, "writeFile", "/" + name, bodies.Get(i))
+        g_written.Push(name)
+    end
+end
+
+func controller(): i64:
+    navigator := salam_js_get_prop(salam_js_window(), "navigator")
+    service := salam_js_get_prop(navigator, "serviceWorker")
+    if salam_js_is_nullish(service): ret 0 end
+    found := salam_js_get_prop(service, "controller")
+    ret salam_js_is_nullish(found) ? 0 : found
+end
+
+func reply_of(ev: i64): Reply:
+    data := salam_js_get_prop(ev, "data")
+    ret Reply {
+        kind = salam_js_get_str(data, "type"),
+        id = salam_js_get_num(data, "id") as int,
+        key = salam_js_get_str(data, "key"),
+        out = salam_js_get_str(data, "out"),
+        failed = salam_js_get_bool(data, "failed"),
+        parse_us = salam_js_get_num(data, "parse") as int,
+        exec_us = salam_js_get_num(data, "exec") as int,
+        heap_kb = salam_js_get_num(data, "heap") as int
+    }
+end
+
+// Load starts the compiler of the page.
+pub func Load(ready: func (), failed: func ()):
+    g_module = object()
+    salam_js_set_prop(
+        g_module,
+        "onRuntimeInitialized",
+        ():
+            _t := salam_js_set_timeout((): on_ready(ready) end, 0)
+        end
+    )
+    salam_js_set_prop(g_module, "onAbort", failed)
+    salam_js_set_prop(salam_js_window(), "Module", g_module)
+    script := salam_js_create("script")
+    salam_js_on(script, "error", failed)
+    salam_js_set_attr(script, "src", "salam-wa-" + build_info.VERSION + ".js")
+    salam_js_append(salam_js_body(), script)
+end
+
+pub func Translate(src: str, lang: str): str: ret translate(src, lang) end
+
+pub func Format(src: str, lang: str): str: ret format_code(src, lang) end
+
+pub func Fixes(src: str, lang: str): str: ret find_fixes(src, lang) end
+
+pub func SyntaxOk(src: str, lang: str): bool: ret syntax_ok(src, lang) == "1" end
+
+pub func Failure(message: str): Outputs:
+    ret Outputs {
+        run = message,
+        html = message,
+        css = message,
+        js = message,
+        failed = true
+    }
+end
+
+pub func OutputsOf(out: str, failed: bool, mode: str): Outputs:
+    if mode != "layout": ret Outputs { run = out, failed = failed } end
+    if failed: ret Failure(out) end
+    parts := page_parts.Split(out)
+    ret Outputs {
+        run = out,
+        html = parts.html,
+        css = parts.css,
+        js = parts.js
+    }
+end
+
+// Build compiles in the page itself, while there is no worker.
+pub func Build(job: Job): Outputs:
+    mut out := ""
+    if job.mode == "layout":
+        out = build_layout(job.src, job.lang)
+    else:
+        _s := set_stdin(job.stdin, "\n")
+        write_files(job.names, job.texts)
+        out = run_app(job.src, job.lang)
+    end
+    mut outputs := OutputsOf(out, number("_salam_web_last_failed") == 1, job.mode)
+    outputs.parse_us = number("_salam_web_parse_micros")
+    outputs.exec_us = number("_salam_web_exec_micros")
+    outputs.heap_kb = (salam_js_call(g_module, "_sbrk", 0.0) as int) / 1024
+    ret outputs
+end
+
+// Starved tells that the last program asked for more input than it got.
+pub func Starved(): bool: ret number("_salam_web_starved") != 0 end
+
+// Live tells if a program in the worker can wait for a typed line.
+pub func Live(): bool: ret controller() != 0 end
+
+// Answer hands a typed line to the waiting program.
+pub func Answer(key: str, line: str): bool:
+    service := controller()
+    if service == 0: ret false end
+    msg := object()
+    salam_js_set_prop(msg, "type", "salam-stdin")
+    salam_js_set_prop(msg, "key", key)
+    salam_js_set_prop(msg, "line", line)
+    _p := salam_js_call(service, "postMessage", msg)
+    ret true
+end
+
+// Start opens a new worker. Messages of the one before are dropped.
+pub func Start(reply: func (Reply), failed: func ()):
+    g_worker = salam_js_new(salam_js_global("Worker"), "worker.js?v=" + build_info.VERSION)
+    g_turn++
+    turn := g_turn
+    salam_js_on_e(
+        g_worker, "message", (ev: i64):
+            if turn == g_turn: reply(reply_of(ev)) end
+        end
+    )
+    salam_js_on(g_worker, "error", (): if turn == g_turn: failed() end end)
+end
+
+pub func Stop():
+    _t := salam_js_call(g_worker, "terminate")
+    g_turn++
+end
+
+pub func Post(job: Job):
+    files := object()
+    each i, name in job.names:
+        salam_js_set_prop(files, name, job.texts.Get(i))
+    end
+    msg := object()
+    salam_js_set_prop(msg, "id", job.id as f64)
+    salam_js_set_prop(msg, "src", job.src)
+    salam_js_set_prop(msg, "lang", job.lang)
+    salam_js_set_prop(msg, "mode", job.mode)
+    salam_js_set_prop(msg, "stdin", job.stdin)
+    salam_js_set_prop(msg, "live", job.live)
+    salam_js_set_prop(msg, "prime", job.prime)
+    salam_js_set_prop(msg, "files", files)
+    _p := salam_js_call(g_worker, "postMessage", msg)
+end

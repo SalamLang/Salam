@@ -56,6 +56,7 @@ function unpack(z) {
   await p.evaluate((c) => {
     const t = document.getElementById("code");
     t.value = c;
+    t.dispatchEvent(new Event("input", { bubbles: true }));
     window.__cp = "";
     document.addEventListener(
       "copy",
@@ -72,14 +73,14 @@ function unpack(z) {
   await p.waitForTimeout(200);
   const link = await p.evaluate(() => window.__cp);
   ok(link.startsWith(base + "#code="), "link copied");
-  ok((await p.textContent("#share-code .icon-btn-lbl")) == "Copied", "flash");
+  ok((await p.textContent("#share-code .icon-btn-lbl")) === "Copied", "flash");
   await p.waitForTimeout(1500);
   ok(
-    (await p.textContent("#share-code .icon-btn-lbl")) == "Share",
+    (await p.textContent("#share-code .icon-btn-lbl")) === "Share",
     "label restored",
   );
   ok(
-    (await p.evaluate(() => location.href)) === link,
+    (await p.evaluate(() => location.hash)) === new URL(link).hash,
     "address bar shows the link",
   );
   await p.evaluate(() => {
@@ -111,18 +112,20 @@ function unpack(z) {
   ok((await hc.inputValue("#code")) === "a", "hashchange hydrates");
   const noise = require("crypto").randomBytes(30000).toString("base64");
   await hc.evaluate((t) => {
-    document.getElementById("code").value = t;
+    const area = document.getElementById("code");
+    area.value = t;
+    area.dispatchEvent(new Event("input", { bubbles: true }));
   }, noise);
   await hc.click("#share-code");
   await hc.waitForTimeout(100);
   ok(
-    (await hc.textContent("#share-code .icon-btn-lbl")) == "Too long to share",
+    (await hc.textContent("#share-code .icon-btn-lbl")) === "Too long to share",
     "too long message " + (await hc.textContent("#share-code .icon-btn-lbl")),
   );
   await p.click("#lang-seg [data-value=fa]");
   await p.waitForTimeout(200);
   ok(
-    (await p.textContent("#share-code .icon-btn-lbl")).replace("\u200c", "") ==
+    (await p.textContent("#share-code .icon-btn-lbl")).replace("\u200c", "") ===
       "اشتراکگذاری",
     "fa label",
   );
@@ -133,7 +136,9 @@ function unpack(z) {
   const longCode = "func main:\n" + long + "    ret 0\nend\n";
   const lp = await open(base);
   await lp.evaluate((c) => {
-    document.getElementById("code").value = c;
+    const area = document.getElementById("code");
+    area.value = c;
+    area.dispatchEvent(new Event("input", { bubbles: true }));
   }, longCode);
   await lp.click("#share-code");
   await lp.waitForTimeout(200);

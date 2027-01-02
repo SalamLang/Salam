@@ -100745,8 +100745,7 @@ func _sha2_words_of(p: void*, w: u32*, n: int):
 repeat n in t: w[t] = _sha2_word(p as u8*, t * 4) end
 end
 if SALAM_ARCH_X64:
-func _sha256_lanes(h: void*, src: void*, from: int, count: int):
-flip := lanes.Join(0x0405060700010203 as u64, 0x0C0D0E0F08090A0B as u64)
+func _sha256_lanes(h: void*, src: void*, from: int, count: int, order: u128):
 k := SHA2_K256 as void*
 x := lanes.Shuffle32(lanes.Load(h, 0), 0xB1)
 y := lanes.Shuffle32(lanes.Load(h, 16), 0x1B)
@@ -100756,10 +100755,10 @@ mut at := from as i64
 repeat count:
 ab0 := ab
 cd0 := cd
-mut w0 := lanes.Shuffle8(lanes.Load(src, at), flip)
-mut w1 := lanes.Shuffle8(lanes.Load(src, at + 16), flip)
-mut w2 := lanes.Shuffle8(lanes.Load(src, at + 32), flip)
-mut w3 := lanes.Shuffle8(lanes.Load(src, at + 48), flip)
+mut w0 := lanes.Shuffle8(lanes.Load(src, at), order)
+mut w1 := lanes.Shuffle8(lanes.Load(src, at + 16), order)
+mut w2 := lanes.Shuffle8(lanes.Load(src, at + 32), order)
+mut w3 := lanes.Shuffle8(lanes.Load(src, at + 48), order)
 mut wk := 0 as u128
 wk = lanes.Add32(w0, lanes.Load(k, 0))
 cd = lanes.Sha256Rounds(cd, ab, wk)
@@ -100806,7 +100805,8 @@ end
 func _sha256_blocks(h: u32*, src: u8*, from: int, count: int):
 if SALAM_ARCH_X64:
 if lanes.Lowered() and lanes.HasSha():
-_sha256_lanes(h as void*, src as void*, from, count)
+order := lanes.Join(0x0405060700010203 as u64, 0x0C0D0E0F08090A0B as u64)
+_sha256_lanes(h as void*, src as void*, from, count, order)
 ret
 end
 end
@@ -100815,6 +100815,17 @@ repeat count in k:
 repeat 16 in t: w[t] = _sha2_word(src, from + k * 64 + t * 4) end
 _sha2_c256(h, w as u32*, h)
 end
+end
+func _sha2_pass(h: u32*, w: u32*, out: u32*):
+if SALAM_ARCH_X64:
+if lanes.Lowered() and lanes.HasSha():
+order := lanes.Join(0x0706050403020100 as u64, 0x0F0E0D0C0B0A0908 as u64)
+repeat 8 in i: out[i] = h[i] end
+_sha256_lanes(out as void*, w as void*, 0, 1, order)
+ret
+end
+end
+_sha2_c256(h, w, out)
 end
 func _sha256_block(s &: Sha256): _sha256_blocks(s.h as u32*, s.blk as u8*, 0, 1) end
 inline func _sha2_pad_half(w: u32*):
@@ -100851,12 +100862,12 @@ repeat 8 in i:
 w[i] = uw[i]
 end
 _sha2_pad_half(w)
-_sha2_c256(mid_i, w, tw)
+_sha2_pass(mid_i, w, tw)
 repeat 8 in i:
 w[i] = tw[i]
 end
 _sha2_pad_half(w)
-_sha2_c256(mid_o, w, uw)
+_sha2_pass(mid_o, w, uw)
 repeat 8 in i:
 aw[i] ^= uw[i]
 end
@@ -194091,6 +194102,7 @@ ret v.value
 end
 package encoding
 import mem
+import cpu.lanes
 if SALAM_ARCH_X64 or SALAM_ARCH_ARM64:
 const HEX_TOPS := 0x8080808080808080 as u64
 const HEX_ONES := 0x0101010101010101 as u64
@@ -194115,10 +194127,10 @@ mut x := ((digits << 4) | (digits >> 8)) & 0x00FF00FF00FF00FF
 x = (x | (x >> 8)) & 0x0000FFFF0000FFFF
 ret (x | (x >> 16)) as u32
 end
-func _hex_encode_words(out: void*, data: void*, n: int): int:
+func _hex_encode_words(out: void*, data: void*, start: int, n: int): int:
 from := data as i64
 into := out as i64
-mut i := 0
+mut i := start
 until i + 4 <= n:
 word := (from + i as i64) as u32*
 text := (into + (i as i64) * 2) as u64*
@@ -194127,10 +194139,10 @@ i += 4
 end
 ret i
 end
-func _hex_decode_words(out: void*, text: void*, n: int): int:
+func _hex_decode_words(out: void*, text: void*, start: int, n: int): int:
 from := text as i64
 into := out as i64
-mut i := 0
+mut i := start
 until i + 4 <= n:
 word := (from + (i as i64) * 2) as u64*
 w := word[0]
@@ -194142,8 +194154,48 @@ end
 ret i
 end
 else:
-func _hex_encode_words(_out: void*, _data: void*, _n: int): int: ret 0 end
-func _hex_decode_words(_out: void*, _text: void*, _n: int): int: ret 0 end
+func _hex_encode_words(_out: void*, _data: void*, start: int, _n: int): int: ret start end
+func _hex_decode_words(_out: void*, _text: void*, start: int, _n: int): int: ret start end
+end
+if SALAM_ARCH_X64:
+inline func _hex_all(b: int): u128:
+w := (b as u64) * (0x0101010101010101 as u64)
+ret lanes.Join(w, w)
+end
+inline func _hex_letters(d: u128): u128:
+ret lanes.Add8(lanes.Add8(d, _hex_all(48)), lanes.Gt8(d, _hex_all(9)) & _hex_all(39))
+end
+func _hex_encode_blocks(out: void*, data: void*, n: int): int:
+mut i := 0
+until i + 16 <= n:
+x := lanes.Load(data, i as i64)
+high := lanes.Shr16(x, 4) & _hex_all(15)
+low := x & _hex_all(15)
+lanes.Store(out, (i as i64) * 2, _hex_letters(lanes.ZipLow8(high, low)))
+lanes.Store(out, (i as i64) * 2 + 16, _hex_letters(lanes.ZipHigh8(high, low)))
+i += 16
+end
+ret i
+end
+inline func _hex_values(x: u128): u128:
+digits := lanes.Sub8(lanes.SubSat8(lanes.Add8(x, _hex_all(0xC6)), _hex_all(6)), _hex_all(0xF0))
+letters := ~lanes.SubSat8(lanes.Sub8(_hex_all(64), x & _hex_all(0xDF)), _hex_all(10))
+ret lanes.Min8(digits, letters)
+end
+inline func _hex_pairs(v: u128): u128:
+ret (lanes.Shl16(v, 4) | lanes.Shr16(v, 8)) & lanes.Join(0x00FF00FF00FF00FF as u64, 0x00FF00FF00FF00FF as u64)
+end
+func _hex_decode_blocks(out: void*, text: void*, n: int): int:
+mut i := 0
+until i + 16 <= n:
+high := _hex_values(lanes.Load(text, (i as i64) * 2))
+low := _hex_values(lanes.Load(text, (i as i64) * 2 + 16))
+if lanes.Mask8(lanes.Gt8(high | low, _hex_all(15)) | high | low) != 0: break end
+lanes.Store(out, i as i64, lanes.Narrow16(_hex_pairs(high), _hex_pairs(low)))
+i += 16
+end
+ret i
+end
 end
 inline func _hex_digit(v: int): u8: ret (v < 10 ? 48 + v : 87 + v) as u8 end
 @en "HexEncodeBytes"
@@ -194153,7 +194205,11 @@ size := n > 0 ? n : 0
 d := mem.Allocate((size * 2 + 1) as u64)
 from := data as u8*
 into := d as u8*
-mut i := _hex_encode_words(d, data, size)
+mut i := 0
+if SALAM_ARCH_X64:
+if lanes.Lowered(): i = _hex_encode_blocks(d, data, size) end
+end
+i = _hex_encode_words(d, data, i, size)
 until i < size:
 v := from[i] as int
 into[i * 2] = _hex_digit(v >> 4)
@@ -194168,7 +194224,11 @@ end
 pub func HexDecodeBytes(text: void*, pairs: int, out: void*): int:
 from := text as u8*
 into := out as u8*
-mut i := _hex_decode_words(out, text, pairs)
+mut i := 0
+if SALAM_ARCH_X64:
+if lanes.Lowered(): i = _hex_decode_blocks(out, text, pairs) end
+end
+i = _hex_decode_words(out, text, i, pairs)
 until i < pairs:
 hi := _hexval(from[i * 2] as int)
 lo := _hexval(from[i * 2 + 1] as int)
@@ -385940,7 +386000,7 @@ let files__tree_paths = [];
 files__tree_files29
 let files__tree_files = []; 
 3
-10717
+10817
 __salz_PickedFile88
 function __salz_PickedFile() {
     return { path: "", name: "", mime: "", size: 0n };
@@ -386139,16 +386199,18 @@ _Salam_g_Sort__str_Vector__str87
 function _Salam_g_Sort__str_Vector__str(v) { _Salam_g_IntroSort__str_Vector__str(v); } 54
 _Salam_g___cpyof__Vector__ustr_Vector__str_i32_i32_i32434
 function _Salam_g___cpyof__Vector__ustr_Vector__str_i32_i32_i32(_v, _s, _n, _st) { let _r = []; let _len = __sal_len(_v); let _i = _s; if (_i < 0) { _i = __sal_o32(_i + _len); } if (_st > 0 && _i < 0) { _i = 0; } if (_st < 0 && _i >= _len) { _i = __sal_o32(_len - 1, 1); } let _k = 0; while (_st !== 0 && _k < _n && _i >= 0 && _i < _len) { _r.push(__sal_vget(_v, _i)); _i = __sal_o32(_i + _st); _k = __sal_o32(_k + 1); } return _r; } 35
-_Salam_g_IntroSort__str_Vector__str333
-function _Salam_g_IntroSort__str_Vector__str(v) { let n = __sal_len(v); if (n < 2 || _Salam_g___in__order__str_Vector__str(v)) { return; } let lg = 0; let m = n; while (m > 1) { m = ((Math.trunc(m / 2)) | 0); lg = __sal_o32(lg + 1); } _Salam_g___intro__str_Vector__str_i32_i32_i32(v, 0, __sal_o32(n - 1, 1), __sal_o32(2 * lg, 2)); } 37
+_Salam_g_IntroSort__str_Vector__str340
+function _Salam_g_IntroSort__str_Vector__str(v) { let n = __sal_len(v); if (n < 2 || _Salam_g___in__order__str_Vector__str(v)) { return; } let lg = 0; let m = n; while (m > 1) { m = ((Math.trunc(m / 2)) | 0); lg = __sal_o32(lg + 1); } _Salam_g___intro__str_Vector__str_i32_i32_i32_i32(v, 0, __sal_o32(n - 1, 1), __sal_o32(2 * lg, 2), 2); } 37
 _Salam_g___in__order__str_Vector__str409
-function _Salam_g___in__order__str_Vector__str(v) { let n = __sal_len(v); let i = 1; if (__sal_vget(v, 1) < __sal_vget(v, 0)) { while (i < n && __sal_vget(v, i) < __sal_vget(v, __sal_o32(i - 1, 1))) { i = __sal_o32(i + 1); } if (i === n) { _Salam_g_Reverse__str_Vector__str(v); } } else { while (i < n && !(__sal_vget(v, i) < __sal_vget(v, __sal_o32(i - 1, 1)))) { i = __sal_o32(i + 1); } } return i === n; } 45
-_Salam_g___intro__str_Vector__str_i32_i32_i32753
-function _Salam_g___intro__str_Vector__str_i32_i32_i32(v, lo_in, hi_in, depth_in) { let lo = lo_in; let hi = hi_in; let depth = depth_in; while (__sal_o32(hi - lo, 1) > 16) { if (depth === 0) { _Salam_g___heapsort__range__str_Vector__str_i32_i32(v, lo, hi); return; } depth = __sal_o32(depth - 1, 1); if (lo > 0 && !(__sal_vget(v, __sal_o32(lo - 1, 1)) < __sal_vget(v, __sal_o32(lo + ((Math.trunc(__sal_o32(hi - lo, 1) / 2)) | 0))))) { lo = _Salam_g___skip__equal__str_Vector__str_i32_i32(v, lo, hi); continue; } let p = _Salam_g___partition__str_Vector__str_i32_i32(v, lo, hi); _Salam_g___intro__str_Vector__str_i32_i32_i32(v, __sal_o32(p + 1), hi, depth); hi = __sal_o32(p - 1, 1); } _Salam_g___insertion__range__str_Vector__str_i32_i32(v, lo, hi); } 33
+function _Salam_g___in__order__str_Vector__str(v) { let n = __sal_len(v); let i = 1; if (__sal_vget(v, 1) < __sal_vget(v, 0)) { while (i < n && __sal_vget(v, i) < __sal_vget(v, __sal_o32(i - 1, 1))) { i = __sal_o32(i + 1); } if (i === n) { _Salam_g_Reverse__str_Vector__str(v); } } else { while (i < n && !(__sal_vget(v, i) < __sal_vget(v, __sal_o32(i - 1, 1)))) { i = __sal_o32(i + 1); } } return i === n; } 49
+_Salam_g___intro__str_Vector__str_i32_i32_i32_i321008
+function _Salam_g___intro__str_Vector__str_i32_i32_i32_i32(v, lo_in, hi_in, depth_in, tries_in) { let lo = lo_in; let hi = hi_in; let depth = depth_in; let tries = tries_in; while (__sal_o32(hi - lo, 1) > 16) { if (depth === 0) { _Salam_g___heapsort__range__str_Vector__str_i32_i32(v, lo, hi); return; } let n = __sal_o32(__sal_o32(hi - lo, 1) + 1); if (tries > 0 && n >= sort__FEW && n <= sort__PIECE) { if (_Salam_g___integers__str_Vector__str_i32_i32(v, lo, n)) { return; } tries = __sal_o32(tries - 1, 1); } depth = __sal_o32(depth - 1, 1); if (lo > 0 && !(__sal_vget(v, __sal_o32(lo - 1, 1)) < __sal_vget(v, __sal_o32(lo + ((Math.trunc(__sal_o32(hi - lo, 1) / 2)) | 0))))) { lo = _Salam_g___skip__equal__str_Vector__str_i32_i32(v, lo, hi); continue; } let p = _Salam_g___partition__str_Vector__str_i32_i32(v, lo, hi); _Salam_g___intro__str_Vector__str_i32_i32_i32_i32(v, __sal_o32(p + 1), hi, depth, tries); hi = __sal_o32(p - 1, 1); } _Salam_g___insertion__range__str_Vector__str_i32_i32(v, lo, hi); } 33
 _Salam_g_Reverse__str_Vector__str215
 function _Salam_g_Reverse__str_Vector__str(v) { let a = 0; let b = __sal_o32(__sal_len(v) - 1, 1); while (a < b) { _Salam_g_Swap__str_Vector__str_i32_i32(v, a, b); a = __sal_o32(a + 1); b = __sal_o32(b - 1, 1); } } 51
 _Salam_g___heapsort__range__str_Vector__str_i32_i32510
-function _Salam_g___heapsort__range__str_Vector__str_i32_i32(v, lo, hi) { let n = __sal_o32(__sal_o32(hi - lo, 1) + 1); if (n < 2) { return; } let i = __sal_o32(((Math.trunc(n / 2)) | 0) - 1, 1); while (i >= 0) { _Salam_g___sift__down__str_Vector__str_i32_i32_i32(v, lo, n, i); i = __sal_o32(i - 1, 1); } let e = __sal_o32(n - 1, 1); while (e > 0) { _Salam_g_Swap__str_Vector__str_i32_i32(v, lo, __sal_o32(lo + e)); _Salam_g___sift__down__str_Vector__str_i32_i32_i32(v, lo, e, 0); e = __sal_o32(e - 1, 1); } } 47
+function _Salam_g___heapsort__range__str_Vector__str_i32_i32(v, lo, hi) { let n = __sal_o32(__sal_o32(hi - lo, 1) + 1); if (n < 2) { return; } let i = __sal_o32(((Math.trunc(n / 2)) | 0) - 1, 1); while (i >= 0) { _Salam_g___sift__down__str_Vector__str_i32_i32_i32(v, lo, n, i); i = __sal_o32(i - 1, 1); } let e = __sal_o32(n - 1, 1); while (e > 0) { _Salam_g_Swap__str_Vector__str_i32_i32(v, lo, __sal_o32(lo + e)); _Salam_g___sift__down__str_Vector__str_i32_i32_i32(v, lo, e, 0); e = __sal_o32(e - 1, 1); } } 44
+_Salam_g___integers__str_Vector__str_i32_i3282
+function _Salam_g___integers__str_Vector__str_i32_i32(v, lo, n) { return false; } 47
 _Salam_g___skip__equal__str_Vector__str_i32_i32501
 function _Salam_g___skip__equal__str_Vector__str_i32_i32(v, lo, hi) { _Salam_g_Swap__str_Vector__str_i32_i32(v, __sal_o32(lo + ((Math.trunc(__sal_o32(hi - lo, 1) / 2)) | 0)), lo); let pivot = __sal_vget(v, lo); let edge = __sal_o32(lo + 1); for (let at = __sal_o32(lo + 1), end = hi, step = (at <= end ? 1 : -1) * 1; step > 0 ? at <= end : at >= end; at += step) { if (!(pivot < __sal_vget(v, at))) { _Salam_g_Swap__str_Vector__str_i32_i32(v, edge, at); edge = __sal_o32(edge + 1); } } return edge; } 45
 _Salam_g___partition__str_Vector__str_i32_i321559
@@ -394599,7 +394661,7 @@ const crypto_SHA2_IV512 = [7640891576956012808n, 13503953896175478587n, 43546855
 crypto_SHA2_IV384209
 const crypto_SHA2_IV384 = [14680500436340154072n, 7105036623409894663n, 10473403895298186519n, 1526699215303891257n, 7436329637833083697n, 10282925794625328401n, 15784041429090275239n, 5167115440072839076n]; 
 3
-16514
+16614
 __salz_U64Pair61
 function __salz_U64Pair() {
     return { hi: 0n, lo: 0n };
@@ -394883,13 +394945,15 @@ function crypto__sha2_word(p, at) { return ((((((((((p[at]) >>> 0) << 24) >>> 0)
 crypto__sha2_words_of126
 function crypto__sha2_words_of(p, w, n) { for (let t = 0; t < n; t++) { w[t] = crypto__sha2_word(p, __sal_o32(t * 4, 2)); } } 21
 crypto__sha256_blocks288
-function crypto__sha256_blocks(h, src, from, count) { let w = new Array(16).fill(0); for (let k = 0; k < count; k++) { for (let t = 0; t < 16; t++) { w[t] = crypto__sha2_word(src, __sal_o32(__sal_o32(from + __sal_o32(k * 64, 2)) + __sal_o32(t * 4, 2))); } crypto__sha2_c256(h, w, h); } } 20
+function crypto__sha256_blocks(h, src, from, count) { let w = new Array(16).fill(0); for (let k = 0; k < count; k++) { for (let t = 0; t < 16; t++) { w[t] = crypto__sha2_word(src, __sal_o32(__sal_o32(from + __sal_o32(k * 64, 2)) + __sal_o32(t * 4, 2))); } crypto__sha2_c256(h, w, h); } } 17
+crypto__sha2_pass72
+function crypto__sha2_pass(h, w, out) { crypto__sha2_c256(h, w, out); } 20
 crypto__sha256_block84
 function crypto__sha256_block(s) { crypto__sha256_blocks(s[0].h, s[0].blk, 0, 1); } 21
 crypto__sha2_pad_half127
 function crypto__sha2_pad_half(w) { w[8] = 2147483648; for (let i = 0; i < 6; i++) { w[__sal_o32(9 + i)] = 0; } w[15] = 768; } 28
 crypto__pbkdf2_sha256_rounds1925
-function crypto__pbkdf2_sha256_rounds(ipad, opad, u, acc, rounds) { let w = __sal_parr(__sal_new(__sal_hn(64n)), 4, 4); let mid_i = __sal_parr(__sal_new(__sal_hn(32n)), 4, 4); let mid_o = __sal_parr(__sal_new(__sal_hn(32n)), 4, 4); let uw = __sal_parr(__sal_new(__sal_hn(32n)), 4, 4); let tw = __sal_parr(__sal_new(__sal_hn(32n)), 4, 4); let aw = __sal_parr(__sal_new(__sal_hn(32n)), 4, 4); let iv = __sal_parr(__sal_new(__sal_hn(32n)), 4, 4); for (let i = 0; i < 8; i++) { iv[i] = crypto_SHA2_IV256[i]; } crypto__sha2_words_of(ipad, w, 16); crypto__sha2_c256(iv, w, mid_i); crypto__sha2_words_of(opad, w, 16); crypto__sha2_c256(iv, w, mid_o); crypto__sha2_words_of(u, uw, 8); crypto__sha2_words_of(acc, aw, 8); for (let i = 0; i < rounds; i++) { for (let i2 = 0; i2 < 8; i2++) { w[i2] = uw[i2]; } crypto__sha2_pad_half(w); crypto__sha2_c256(mid_i, w, tw); for (let i3 = 0; i3 < 8; i3++) { w[i3] = tw[i3]; } crypto__sha2_pad_half(w); crypto__sha2_c256(mid_o, w, uw); for (let i4 = 0; i4 < 8; i4++) { aw[i4] = ((aw[i4] ^ uw[i4]) >>> 0); } } for (let i = 0; i < 8; i++) { let x = uw[i]; let y = aw[i]; crypto__bput(u, __sal_o32(i * 4, 2), ((((((x >>> 24) >>> 0) & 255) >>> 0)) | 0)); crypto__bput(u, __sal_o32(__sal_o32(i * 4, 2) + 1), ((((((x >>> 16) >>> 0) & 255) >>> 0)) | 0)); crypto__bput(u, __sal_o32(__sal_o32(i * 4, 2) + 2), ((((((x >>> 8) >>> 0) & 255) >>> 0)) | 0)); crypto__bput(u, __sal_o32(__sal_o32(i * 4, 2) + 3), ((((x & 255) >>> 0)) | 0)); crypto__bput(acc, __sal_o32(i * 4, 2), ((((((y >>> 24) >>> 0) & 255) >>> 0)) | 0)); crypto__bput(acc, __sal_o32(__sal_o32(i * 4, 2) + 1), ((((((y >>> 16) >>> 0) & 255) >>> 0)) | 0)); crypto__bput(acc, __sal_o32(__sal_o32(i * 4, 2) + 2), ((((((y >>> 8) >>> 0) & 255) >>> 0)) | 0)); crypto__bput(acc, __sal_o32(__sal_o32(i * 4, 2) + 3), ((((y & 255) >>> 0)) | 0)); } mem_Free(iv); mem_Free(aw); mem_Free(tw); mem_Free(uw); mem_Free(mid_o); mem_Free(mid_i); mem_Free(w); } 21
+function crypto__pbkdf2_sha256_rounds(ipad, opad, u, acc, rounds) { let w = __sal_parr(__sal_new(__sal_hn(64n)), 4, 4); let mid_i = __sal_parr(__sal_new(__sal_hn(32n)), 4, 4); let mid_o = __sal_parr(__sal_new(__sal_hn(32n)), 4, 4); let uw = __sal_parr(__sal_new(__sal_hn(32n)), 4, 4); let tw = __sal_parr(__sal_new(__sal_hn(32n)), 4, 4); let aw = __sal_parr(__sal_new(__sal_hn(32n)), 4, 4); let iv = __sal_parr(__sal_new(__sal_hn(32n)), 4, 4); for (let i = 0; i < 8; i++) { iv[i] = crypto_SHA2_IV256[i]; } crypto__sha2_words_of(ipad, w, 16); crypto__sha2_c256(iv, w, mid_i); crypto__sha2_words_of(opad, w, 16); crypto__sha2_c256(iv, w, mid_o); crypto__sha2_words_of(u, uw, 8); crypto__sha2_words_of(acc, aw, 8); for (let i = 0; i < rounds; i++) { for (let i2 = 0; i2 < 8; i2++) { w[i2] = uw[i2]; } crypto__sha2_pad_half(w); crypto__sha2_pass(mid_i, w, tw); for (let i3 = 0; i3 < 8; i3++) { w[i3] = tw[i3]; } crypto__sha2_pad_half(w); crypto__sha2_pass(mid_o, w, uw); for (let i4 = 0; i4 < 8; i4++) { aw[i4] = ((aw[i4] ^ uw[i4]) >>> 0); } } for (let i = 0; i < 8; i++) { let x = uw[i]; let y = aw[i]; crypto__bput(u, __sal_o32(i * 4, 2), ((((((x >>> 24) >>> 0) & 255) >>> 0)) | 0)); crypto__bput(u, __sal_o32(__sal_o32(i * 4, 2) + 1), ((((((x >>> 16) >>> 0) & 255) >>> 0)) | 0)); crypto__bput(u, __sal_o32(__sal_o32(i * 4, 2) + 2), ((((((x >>> 8) >>> 0) & 255) >>> 0)) | 0)); crypto__bput(u, __sal_o32(__sal_o32(i * 4, 2) + 3), ((((x & 255) >>> 0)) | 0)); crypto__bput(acc, __sal_o32(i * 4, 2), ((((((y >>> 24) >>> 0) & 255) >>> 0)) | 0)); crypto__bput(acc, __sal_o32(__sal_o32(i * 4, 2) + 1), ((((((y >>> 16) >>> 0) & 255) >>> 0)) | 0)); crypto__bput(acc, __sal_o32(__sal_o32(i * 4, 2) + 2), ((((((y >>> 8) >>> 0) & 255) >>> 0)) | 0)); crypto__bput(acc, __sal_o32(__sal_o32(i * 4, 2) + 3), ((((y & 255) >>> 0)) | 0)); } mem_Free(iv); mem_Free(aw); mem_Free(tw); mem_Free(uw); mem_Free(mid_o); mem_Free(mid_i); mem_Free(w); } 21
 crypto__sha256_update982
 function crypto__sha256_update(s, p, n) { let i = 0; while (i < n) { if (s[0].blen === 0 && __sal_o32(n - i, 1) >= crypto_SHA2_SHA256_BLOCK) { let blocks = __sal_o32(Math.trunc(__sal_o32(n - i, 1) / __sal_nz(crypto_SHA2_SHA256_BLOCK, 0)), 4); crypto__sha256_blocks(s[0].h, p, i, blocks); i = __sal_o32(i + __sal_o32(blocks * crypto_SHA2_SHA256_BLOCK, 2)); s[0].total = BigInt.asUintN(64, s[0].total + BigInt.asUintN(64, BigInt.asUintN(64, BigInt(blocks)) * 64n)); continue; } let space = __sal_o32(crypto_SHA2_SHA256_BLOCK - s[0].blen, 1); let take = __sal_o32(n - i, 1); if (take > space) { take = space; } let src = p; let at = s[0].blen; for (let j = 0, count = take; j < count; j++) { s[0].blk[__sal_o32(at + j)] = src[__sal_o32(i + j)]; } s[0].blen = __sal_o32(s[0].blen + take); i = __sal_o32(i + take); s[0].total = BigInt.asUintN(64, s[0].total + BigInt.asUintN(64, BigInt(take))); if (s[0].blen === crypto_SHA2_SHA256_BLOCK) { crypto__sha256_block(s); s[0].blen = 0; } } } 20
 crypto__sha256_final1281
@@ -394950,16 +395014,48 @@ __salc_crypto_2eMd5_1662724466114
 function __salc_crypto_2eMd5_1662724466(o){return{h:(o.h).slice(),blk:(o.blk).slice(),blen:o.blen,total:o.total};}19
 std/sort/sort.salam0
 1
-133
-std/collections/collections.salam1
-02
-1115
+233
+std/collections/collections.salam17
+std/mem/mem.salam1
+511
+sort__PIECE28
+const sort__PIECE = 65536; 
+9
+sort__FEW24
+const sort__FEW = 256; 
+13
+sort__SAMPLES27
+const sort__SAMPLES = 64; 
+11
+sort__TALLY27
+const sort__TALLY = 4096; 
+11
+sort__CROWD25
+const sort__CROWD = 16; 
+2
+1915
 sort__bucket_of261
 function sort__bucket_of(x, lo, span, n) { let off = __sal_o64(BigInt(x) - BigInt(lo), 1); let bi = __sal_o64(__sal_o64(off * BigInt(n), 2) / __sal_wnz(span, 0), 4); if ((bi >= BigInt(n))) { return __sal_o32(n - 1, 1); } return Number(BigInt.asIntN(32, bi)); } 15
 sort_BucketSort1754
 function sort_BucketSort(v) { let n = __sal_len(v); if (n < 2) { return; } let lo = __sal_vget(v, 0); let hi = lo; let i = 1; while (i < n) { let x = __sal_vget(v, i); if (x < lo) { lo = x; } if (hi < x) { hi = x; } i = __sal_o32(i + 1); } if (lo === hi) { return; } let span = __sal_o64(__sal_o64(BigInt(hi) - BigInt(lo), 1) + 1n); let count = []; let b = 0; while (b <= n) { count.push(0); b = __sal_o32(b + 1); } i = 0; while (i < n) { let bi = sort__bucket_of(__sal_vget(v, i), lo, span, n); __sal_vput(count, bi, __sal_o32(__sal_vget(count, bi) + 1)); i = __sal_o32(i + 1); } let s = 1; while (s <= n) { __sal_vput(count, s, __sal_o32(__sal_vget(count, s) + __sal_vget(count, __sal_o32(s - 1, 1)))); s = __sal_o32(s + 1); } let starts = []; let k = 0; while (k < n) { if (k === 0) { starts.push(0); } else { starts.push(__sal_vget(count, __sal_o32(k - 1, 1))); } k = __sal_o32(k + 1); } let cursor = []; k = 0; while (k < n) { cursor.push(__sal_vget(starts, k)); k = __sal_o32(k + 1); } let out = []; i = 0; while (i < n) { out.push(0); i = __sal_o32(i + 1); } i = 0; while (i < n) { let bi = sort__bucket_of(__sal_vget(v, i), lo, span, n); let pos = __sal_vget(cursor, bi); __sal_vput(out, pos, __sal_vget(v, i)); __sal_vput(cursor, bi, __sal_o32(pos + 1)); i = __sal_o32(i + 1); } k = 0; while (k < n) { let bstart = __sal_vget(starts, k); let bend = n; if (k < __sal_o32(n - 1, 1)) { bend = __sal_vget(starts, __sal_o32(k + 1)); } if (__sal_o32(bend - bstart, 1) > 1) { _Salam_g___insertion__range__i32_Vector__i32_i32_i32(out, bstart, __sal_o32(bend - 1, 1)); } k = __sal_o32(k + 1); } i = 0; while (i < n) { __sal_vput(v, i, __sal_vget(out, i)); i = __sal_o32(i + 1); } out, undefined; cursor, undefined; starts, undefined; count, undefined; } 17
 sort_CountingSort723
-function sort_CountingSort(v) { let n = __sal_len(v); if (n < 2) { return; } let lo = __sal_vget(v, 0); let hi = lo; let i = 1; while (i < n) { let x = __sal_vget(v, i); if (x < lo) { lo = x; } if (hi < x) { hi = x; } i = __sal_o32(i + 1); } let range = __sal_o32(__sal_o32(hi - lo, 1) + 1); let count = []; for (let j = 0; j < range; j++) { count.push(0); } i = 0; while (i < n) { let idx = __sal_o32(__sal_vget(v, i) - lo, 1); __sal_vput(count, idx, __sal_o32(__sal_vget(count, idx) + 1)); i = __sal_o32(i + 1); } let o = 0; for (let k = 0; k < range; k++) { let cnt = __sal_vget(count, k); while (cnt > 0) { __sal_vput(v, o, __sal_o32(lo + k)); o = __sal_o32(o + 1); cnt = __sal_o32(cnt - 1, 1); } } count, undefined; } 14
+function sort_CountingSort(v) { let n = __sal_len(v); if (n < 2) { return; } let lo = __sal_vget(v, 0); let hi = lo; let i = 1; while (i < n) { let x = __sal_vget(v, i); if (x < lo) { lo = x; } if (hi < x) { hi = x; } i = __sal_o32(i + 1); } let range = __sal_o32(__sal_o32(hi - lo, 1) + 1); let count = []; for (let j = 0; j < range; j++) { count.push(0); } i = 0; while (i < n) { let idx = __sal_o32(__sal_vget(v, i) - lo, 1); __sal_vput(count, idx, __sal_o32(__sal_vget(count, idx) + 1)); i = __sal_o32(i + 1); } let o = 0; for (let k = 0; k < range; k++) { let cnt = __sal_vget(count, k); while (cnt > 0) { __sal_vput(v, o, __sal_o32(lo + k)); o = __sal_o32(o + 1); cnt = __sal_o32(cnt - 1, 1); } } count, undefined; } 22
+_Salam_sort___bits_i3277
+function _Salam_sort___bits_i32(x) { return BigInt.asUintN(64, BigInt(x)); } 22
+_Salam_sort___bits_u3257
+function _Salam_sort___bits_u32(x) { return BigInt(x); } 22
+_Salam_sort___bits_i6469
+function _Salam_sort___bits_i64(x) { return BigInt.asUintN(64, x); } 22
+_Salam_sort___bits_u6449
+function _Salam_sort___bits_u64(x) { return x; } 32
+_Salam_sort___from__bits_i32_u6493
+function _Salam_sort___from__bits_i32_u64(_like, x) { return Number(BigInt.asIntN(32, x)); } 32
+_Salam_sort___from__bits_u32_u6494
+function _Salam_sort___from__bits_u32_u64(_like, x) { return Number(BigInt.asUintN(32, x)); } 32
+_Salam_sort___from__bits_i64_u6485
+function _Salam_sort___from__bits_i64_u64(_like, x) { return BigInt.asIntN(64, x); } 32
+_Salam_sort___from__bits_u64_u6466
+function _Salam_sort___from__bits_u64_u64(_like, x) { return x; } 14
 sort__key_swap142
 function sort__key_swap(idx, i, j) { let t = __sal_vget(idx[0], i); __sal_vput(idx[0], i, __sal_vget(idx[0], j)); __sal_vput(idx[0], j, t); } 19
 sort__key_insertion412
@@ -395580,9 +395676,10 @@ __salc_thread_2eThread_91112780770
 function __salc_thread_2eThread_911127807(o){return{handle:o.handle};}27
 std/encoding/encoding.salam19
 std/core/core.salam1
-217
+317
 std/mem/mem.salam17
-std/str/str.salam1
+std/str/str.salam25
+std/cpu/lanes/lanes.salam1
 02
 3112
 encoding__bp52
@@ -395632,16 +395729,16 @@ encoding_URLDecode1413
 function encoding_URLDecode(s) { let n = __sal_len(s); let bp = encoding__bp(s); let sb = ({ s: "" }); let i = 0; while (i < n) { let code = encoding__ub(bp, i); if (code === 37) { if (__sal_o32(i + 1) < n && encoding__hexval(encoding__ub(bp, __sal_o32(i + 1))) < 0) { let k = __salc_core_2eError_2133232742(encoding__enc_err(s, 1, "malformed percent escape", i, "url")); const __retv7 = ({ tag: 1, value: { error: __salc_core_2eError_2133232742(k) } }); undefined; return __retv7; } if (__sal_o32(i + 2) < n && encoding__hexval(encoding__ub(bp, __sal_o32(i + 2))) < 0) { let t = __salc_core_2eError_2133232742(encoding__enc_err(s, 1, "malformed percent escape", i, "url")); const __retv8 = ({ tag: 1, value: { error: __salc_core_2eError_2133232742(t) } }); undefined; return __retv8; } if (__sal_o32(i + 2) >= n) { let u = __salc_core_2eError_2133232742(encoding__enc_err(s, 2, "incomplete percent escape", i, "url")); const __retv9 = ({ tag: 1, value: { error: __salc_core_2eError_2133232742(u) } }); undefined; return __retv9; } __sal_bch(sb, __sal_o32(__sal_o32(encoding__hexval(encoding__ub(bp, __sal_o32(i + 1))) * 16, 2) + encoding__hexval(encoding__ub(bp, __sal_o32(i + 2))))); i = __sal_o32(i + 3); } else { if (code === 43) { __sal_bch(sb, 32); } else { __sal_bch(sb, code); } i = __sal_o32(i + 1); } } let out = sb.s; const __retv10 = ({ tag: 0, value: { value: out } }); undefined; return __retv10; } 26
 encoding_Base64DecodeBytes1221
 function encoding_Base64DecodeBytes(s, out, cap) { let sb = ({ s: "" }); let room = cap; if (room < 0) { room = 0; } let k = (() => { const __a = out; const __ref = [sb]; const __r = encoding__b64_decode_into(s, __ref, __a, room); sb = __ref[0]; return __r; })(); { const __msubj11 = k; if ((__msubj11.tag === 1)) { let t = __salc_____Throws____Err__i32_1872054778(__msubj11.value); let u = __salc_core_2eError_2133232742(t.error); const __retv12 = ({ tag: 1, value: { error: __salc_core_2eError_2133232742(u) } }); undefined; return __retv12; } else if (true) { void (0); } } let written = (() => {const __msubj13 = k; if ((__msubj13.tag === 0)) { let i = __salc_____Throws____Ok__i32_934715728(__msubj13.value); let i2 = i.value; return i2; } })(); if (written > room) { let i3 = __salc_core_2eError_2133232742(core_Error_OwnMessage(__salc_core_2eError_2133232742(core_Error_Wrap(__salc_core_2eError_2133232742(core___Error__New(5, `decoded data needs ${written} bytes but the buffer holds ${room}`)), "base64")))); const __retv14 = ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i3) } }); undefined; return __retv14; } const __retv15 = ({ tag: 0, value: { value: written } }); undefined; return __retv15; } 26
-encoding__hex_encode_words67
-function encoding__hex_encode_words(_out, _data, _n) { return 0; } 26
-encoding__hex_decode_words67
-function encoding__hex_decode_words(_out, _text, _n) { return 0; } 19
+encoding__hex_encode_words78
+function encoding__hex_encode_words(_out, _data, start, _n) { return start; } 26
+encoding__hex_decode_words78
+function encoding__hex_decode_words(_out, _text, start, _n) { return start; } 19
 encoding__hex_digit101
 function encoding__hex_digit(v) { return ((v < 10 ? __sal_o32(48 + v) : __sal_o32(87 + v)) & 255); } 23
-encoding_HexEncodeBytes518
-function encoding_HexEncodeBytes(data, n) { let size = n > 0 ? n : 0; let d = __sal_new(__sal_hn(BigInt.asUintN(64, BigInt(__sal_o32(__sal_o32(size * 2, 2) + 1))))); let from = data; let into = d; let i = encoding__hex_encode_words(d, data, size); while (i < size) { let v = ((from[i]) | 0); into[__sal_o32(i * 2, 2)] = encoding__hex_digit(((v >> 4) | 0)); into[__sal_o32(__sal_o32(i * 2, 2) + 1)] = encoding__hex_digit(((v & 15) | 0)); i = __sal_o32(i + 1); } into[__sal_o32(size * 2, 2)] = 0; return __sal_str(d); } 23
-encoding_HexDecodeBytes430
-function encoding_HexDecodeBytes(text, pairs, out) { let from = text; let into = out; let i = encoding__hex_decode_words(out, text, pairs); while (i < pairs) { let hi = encoding__hexval(((from[__sal_o32(i * 2, 2)]) | 0)); let lo = encoding__hexval(((from[__sal_o32(__sal_o32(i * 2, 2) + 1)]) | 0)); if (hi < 0 || lo < 0) { return i; } into[i] = ((__sal_o32(__sal_o32(hi * 16, 2) + lo)) & 255); i = __sal_o32(i + 1); } return i; } 28
+encoding_HexEncodeBytes528
+function encoding_HexEncodeBytes(data, n) { let size = n > 0 ? n : 0; let d = __sal_new(__sal_hn(BigInt.asUintN(64, BigInt(__sal_o32(__sal_o32(size * 2, 2) + 1))))); let from = data; let into = d; let i = 0; i = encoding__hex_encode_words(d, data, i, size); while (i < size) { let v = ((from[i]) | 0); into[__sal_o32(i * 2, 2)] = encoding__hex_digit(((v >> 4) | 0)); into[__sal_o32(__sal_o32(i * 2, 2) + 1)] = encoding__hex_digit(((v & 15) | 0)); i = __sal_o32(i + 1); } into[__sal_o32(size * 2, 2)] = 0; return __sal_str(d); } 23
+encoding_HexDecodeBytes440
+function encoding_HexDecodeBytes(text, pairs, out) { let from = text; let into = out; let i = 0; i = encoding__hex_decode_words(out, text, i, pairs); while (i < pairs) { let hi = encoding__hexval(((from[__sal_o32(i * 2, 2)]) | 0)); let lo = encoding__hexval(((from[__sal_o32(__sal_o32(i * 2, 2) + 1)]) | 0)); if (hi < 0 || lo < 0) { return i; } into[i] = ((__sal_o32(__sal_o32(hi * 16, 2) + lo)) & 255); i = __sal_o32(i + 1); } return i; } 28
 __salz_____Throws____Ok__i3269
 function __salz_____Throws____Ok__i32() {
     return { value: 0 };
@@ -656735,6 +656832,175 @@ end
 end
 end
 package sort
+import mem
+const _PIECE := 65536
+const _FEW := 256
+const _SAMPLES := 64
+const _TALLY := 4096
+const _CROWD := 16
+struct _Digits<T>:
+pub func _sort_run(_a: T*?, _n: int): bool: ret false end
+pub func _sort_run(a: int*, n: int): bool: ret _by_digits(a, n) end
+pub func _sort_run(a: u32*, n: int): bool: ret _by_digits(a, n) end
+pub func _sort_run(a: i64*, n: int): bool: ret _by_digits(a, n) end
+pub func _sort_run(a: u64*, n: int): bool: ret _by_digits(a, n) end
+end
+func _bits(x: int): u64: ret x as u64 end
+func _bits(x: u32): u64: ret x end
+func _bits(x: i64): u64: ret x as u64 end
+func _bits(x: u64): u64: ret x end
+func _from_bits(_like: int, x: u64): int: ret x as int end
+func _from_bits(_like: u32, x: u64): u32: ret x as u32 end
+func _from_bits(_like: i64, x: u64): i64: ret x as i64 end
+func _from_bits(_like: u64, x: u64): u64: ret x end
+func _scatter<T>(a: T*, out: T*, n: int, base: u64, shift: u64, mask: u64, starts: u32*):
+repeat n in i:
+x := a[i]
+digit := ((_bits(x) - base) >> shift) & mask
+at := starts[digit]
+out[at] = x
+starts[digit] = at + 1
+end
+end
+func _settle<T>(from: T*, a: T*, n: int, most: int): bool:
+mut left := most
+mut top := from[0]
+a[0] = top
+mut i := 1
+until i < n:
+x := from[i]
+if x < top:
+a[i] = top
+mut at := i - 1
+until at > 0 and x < a[at - 1]:
+a[at] = a[at - 1]
+at--
+end
+a[at] = x
+left -= i - at
+if left < 0: ret false end
+else:
+a[i] = x
+top = x
+end
+i++
+end
+ret true
+end
+func _one_digit<T>(a: T*, other: T*, n: int, base: u64, top: int, counts: u32*): bool:
+mut width := 1
+until (n - 1) >> width != 0: width++ end
+shift := (top - width) as u64
+digits := 1 << width
+repeat digits in i: counts[i] = 0 end
+repeat n in i: counts[(_bits(a[i]) - base) >> shift]++ end
+mut next := 0 as u32
+mut most := 0 as u32
+repeat digits in i:
+some := counts[i]
+most = most < some ? some : most
+counts[i] = next
+next += some
+end
+if most > _CROWD as u32: ret false end
+_scatter(a, other, n, base, shift, (digits - 1) as u64, counts)
+ret _settle(other, a, n, n * _CROWD)
+end
+func _order_runs<T>(a: T*, other: T*, n: int, base: u64, shift: u64, counts: u32*):
+mut from := 0
+until from < n:
+run := (_bits(a[from]) - base) >> shift
+mut next := from + 1
+until next < n and (_bits(a[next]) - base) >> shift == run: next++ end
+if next - from > 1:
+part := ((a as u64) + (from as u64) * size(T)) as T*
+_order_digits(part, other, next - from, counts, false)
+end
+from = next
+end
+end
+func _tally<T>(a: T*, n: int, low: T, values: int, counts: u32*):
+base := _bits(low)
+repeat values in i: counts[i] = 0 end
+repeat n in i: counts[_bits(a[i]) - base]++ end
+mut at := 0
+repeat values in i:
+x := _from_bits(low, base + i as u64)
+stop := at + counts[i] as int
+until at < stop:
+a[at] = x
+at++
+end
+end
+end
+func _clustered<T>(a: T*, n: int, base: u64, shift: u64): bool:
+mut same := 0
+mut last := 0 as u64
+repeat _SAMPLES in i:
+digit := (_bits(a[i * (n / _SAMPLES)]) - base) >> shift
+same += (digit == last) as int
+last = digit
+end
+ret same > _SAMPLES / 4
+end
+func _order_digits<T>(a: T*, other: T*, n: int, counts: u32*, picky: bool): bool:
+if _settle(a, a, n, n / 2): ret true end
+mut low := a[0]
+mut high := low
+repeat n in i:
+x := a[i]
+low = x < low ? x : low
+high = high < x ? x : high
+end
+base := _bits(low)
+range := _bits(high) - base
+if range < _TALLY as u64 and range <= n as u64:
+_tally(a, n, low, range as int + 1, counts)
+ret true
+end
+mut width := 1
+until n >> width != 0: width++ end
+width = (width + 3) / 2
+mut top := 1
+until top < 64 and range >> (top as u64) != 0: top++ end
+if top <= width * 2: width = (top + 1) / 2 end
+shift := (top - width * 2 > 0 ? top - width * 2 : 0) as u64
+far := shift + width as u64
+if picky and shift > 0 and _clustered(a, n, base, far): ret false end
+if shift > 0 and n <= _TALLY and _one_digit(a, other, n, base, top, counts): ret true end
+digits := 1 << width
+mask := (digits - 1) as u64
+highs := ((counts as u64) + (digits as u64) * 4) as u32*
+repeat digits * 2 in i: counts[i] = 0 end
+repeat n in i:
+key := (_bits(a[i]) - base) >> shift
+counts[key & mask]++
+highs[key >> (width as u64)]++
+end
+mut next_low := 0 as u32
+mut next_high := 0 as u32
+repeat digits in i:
+some := counts[i]
+counts[i] = next_low
+next_low += some
+more := highs[i]
+highs[i] = next_high
+next_high += more
+end
+_scatter(a, other, n, base, shift, mask, counts)
+_scatter(other, a, n, base, far, mask, highs)
+if shift > 0 and not _settle(a, a, n, n / 2): _order_runs(a, other, n, base, shift, counts) end
+ret true
+end
+func _by_digits<T>(a: T*, n: int): bool:
+bytes := (n as u64) * size(T)
+room := mem.Allocate(bytes + (_TALLY as u64) * 4)
+if room == null: ret false end
+done := _order_digits(a, room as T*, n, ((room as u64) + bytes) as u32*, true)
+mem.Free(room)
+ret done
+end
+package sort
 @en "GnomeSort"
 @fa "مرتب سازی حلزونی"
 pub func GnomeSort<T>(v: Vector<T>):
@@ -656829,14 +657095,30 @@ i++
 end
 end
 package sort
-func _intro<T>(v: Vector<T>, lo_in: int, hi_in: int, depth_in: int):
+func _integers<T>(v: Vector<T>, lo: int, n: int): bool:
+if defined(SALAM_JS):
+ret false
+else:
+digits := _Digits {} as _Digits<T>
+ret digits._sort_run(
+((v.data as u64) + (lo as u64) * size(T)) as T*, n
+)
+end
+end
+func _intro<T>(v: Vector<T>, lo_in: int, hi_in: int, depth_in: int, tries_in: int):
 mut lo := lo_in
 mut hi := hi_in
 mut depth := depth_in
+mut tries := tries_in
 until hi - lo > 16:
 if depth == 0:
 _heapsort_range(v, lo, hi)
 ret
+end
+n := hi - lo + 1
+if tries > 0 and n >= _FEW and n <= _PIECE:
+if _integers(v, lo, n): ret end
+tries--
 end
 depth--
 if lo > 0 and not (v.Get(lo - 1) < v.Get(lo + (hi - lo) / 2)):
@@ -656844,7 +657126,7 @@ lo = _skip_equal(v, lo, hi)
 continue
 end
 p := _partition(v, lo, hi)
-_intro(v, p + 1, hi, depth)
+_intro(v, p + 1, hi, depth, tries)
 hi = p - 1
 end
 _insertion_range(v, lo, hi)
@@ -656860,7 +657142,7 @@ until m > 1:
 m /= 2
 lg++
 end
-_intro(v, 0, n - 1, 2 * lg)
+_intro(v, 0, n - 1, 2 * lg, 2)
 end
 package sort
 func _key_swap(idx &: Vector<int>, i: int, j: int):

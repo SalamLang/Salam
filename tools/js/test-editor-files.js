@@ -366,6 +366,69 @@ const types = {
     ),
     "the last tab's buttons are not under +",
   );
+  const clickPartTab = async (key, hidden) => {
+    await p.evaluate(() => {
+      document.getElementById("tab--1").scrollIntoView();
+      document.getElementById("tab--1").click();
+    });
+    await p.waitForTimeout(150);
+    const at = await p.evaluate(
+      ([key, hidden]) => {
+        const tabs = document.getElementById("tabs");
+        const name = document.getElementById("tab-" + key);
+        const add = document.getElementById("tab-add");
+        const rtl = getComputedStyle(tabs).direction === "rtl";
+        const a = add.getBoundingClientRect();
+        const n = name.getBoundingClientRect();
+        tabs.scrollLeft += rtl
+          ? n.left + hidden - a.right
+          : n.right - hidden - a.left;
+        const b = name.getBoundingClientRect();
+        return {
+          x: rtl ? b.right - 6 : b.left + 6,
+          y: (b.top + b.bottom) / 2,
+        };
+      },
+      [key, hidden],
+    );
+    await p.waitForTimeout(100);
+    await p.mouse.click(at.x, at.y);
+    await p.waitForTimeout(300);
+    return p.evaluate((key) => {
+      const x = document.querySelector("#tabs .tab-wrap.on .tab-x");
+      if (!x || x.dataset.del !== String(key)) return "not chosen";
+      const b = x.getBoundingClientRect();
+      const top = document.elementFromPoint(
+        (b.left + b.right) / 2,
+        (b.top + b.bottom) / 2,
+      );
+      return x.contains(top) ? "" : "covered by " + (top && top.id);
+    }, key);
+  };
+  for (const lang of ["en", "fa"]) {
+    if (lang === "fa") {
+      await p.goto(base + "index.html?lang=fa");
+      await p.waitForSelector("#tab-6");
+    }
+    const bad = [];
+    for (const key of [3, 6]) {
+      for (const hidden of [0, 20, -20, -40]) {
+        const why = await clickPartTab(key, hidden);
+        if (why) bad.push(`tab ${key}, ${hidden} px hidden: ${why}`);
+      }
+    }
+    ok(
+      bad.length === 0,
+      `${lang}: a click on a tab at the edge shows its buttons ${bad.join("; ")}`,
+    );
+  }
+  await p.goto(base + "index.html?lang=en");
+  await p.waitForFunction(
+    () => !document.getElementById("run").disabled,
+    null,
+    { timeout: 60000 },
+  );
+  await p.waitForTimeout(800);
   await p.setViewportSize({ width: 1280, height: 720 });
 
   await p.click("#share-code");

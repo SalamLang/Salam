@@ -8,6 +8,9 @@ const _F10 := [
 ]
 const POW5_MIN := -342
 const POW5_MAX := 324
+const TIE_MIN := -4
+const TIE_MAX := 23
+const ABS_MASK := 0x7FFFFFFFFFFFFFFF
 const LOW32 := 0xFFFFFFFF
 const FRAC_MASK := 0xFFFFFFFFFFFFF
 const HIDDEN_BIT := 0x10000000000000
@@ -53,24 +56,18 @@ func _shortest(c: u64, q: int, closer: bool, k10 &: int): u64:
     lower := even ? vbl : vbl + (1 as u64)
     upper := even ? vbr : vbr - (1 as u64)
     s := vb >> (2 as u64)
-    if s >= (10 as u64):
-        sp := s / (10 as u64)
-        up_in := lower <= (sp * (40 as u64))
-        wp_in := ((sp * (40 as u64)) + (40 as u64)) <= upper
-        if up_in != wp_in:
-            k10 = k + 1
-            ret wp_in ? sp + (1 as u64) : sp
-        end
-    end
-    k10 = k
-    u_in := lower <= (s << (2 as u64))
-    w_in := ((s << (2 as u64)) + (4 as u64)) <= upper
-    if u_in != w_in:
-        ret w_in ? s + (1 as u64) : s
-    end
-    mid := (s << (2 as u64)) + (2 as u64)
-    up := vb > mid or (vb == mid and (s & (1 as u64)) != (0 as u64))
-    ret up ? s + (1 as u64) : s
+    sp := s / (10 as u64)
+    tens := sp * (40 as u64)
+    tens_low := lower <= tens ? 1 as u64 : 0 as u64
+    tens_high := tens + (40 as u64) <= upper ? 1 as u64 : 0 as u64
+    shorter := (tens_low ^ tens_high) & (s >= (10 as u64) ? 1 as u64 : 0 as u64)
+    ones := s << (2 as u64)
+    ones_low := lower <= ones ? 1 as u64 : 0 as u64
+    ones_high := ones + (4 as u64) <= upper ? 1 as u64 : 0 as u64
+    nearest := vb + (s & (1 as u64)) > ones + (2 as u64) ? 1 as u64 : 0 as u64
+    step := ones_low != ones_high ? ones_high : nearest
+    k10 = k + (shorter as int)
+    ret shorter != (0 as u64) ? sp + tens_high : s + step
 end
 
 pure func _count_digits(v: u64): int:
@@ -125,7 +122,7 @@ func _fast_fmt64(v: f64, p: u8*): int:
         small := _shortest(frac, -1074, false, low_k)
         ret _render(p, neg, small, low_k, 15)
     end
-    short := _short_decimal(neg ? -v : v, neg, p)
+    short := _short_decimal(_bits_f64(bits & (ABS_MASK as u64)), neg, p)
     if short > 0:
         ret short
     end
@@ -180,33 +177,19 @@ func _eisel_lemire(man: u64, exp10: int, out &: u64): bool:
     end
     clz := _lead_zeros(man)
     w := man << (clz as u64)
-    mut ex := (((217706 * exp10) >> 16) + 1087) - clz
     ghi := _pow5_hi(exp10)
-    mut xhi := _mulhi(w, ghi)
-    mut xlo := w * ghi
-    if (xhi & (0x1FF as u64)) == (0x1FF as u64) and (xlo + w) < w:
-        glo := _pow5_lo(exp10)
-        yhi := _mulhi(w, glo)
-        ylo := w * glo
-        lo := xlo + yhi
-        mut hi := xhi
-        if lo < xlo:
-            hi++
-        end
-        if (hi & (0x1FF as u64)) == (0x1FF as u64) and (lo + (1 as u64)) == (0 as u64) and
-            (ylo + w) < w:
-            ret false
-        end
-        xhi = hi
-        xlo = lo
+    mut hi := _mulhi(w, ghi)
+    mut lo := w * ghi
+    if (hi & (0x1FF as u64)) == (0x1FF as u64):
+        up := exp10 < 0 and exp10 >= -27 ? 1 as u64 : 0 as u64
+        more := _mulhi(w, _pow5_lo(exp10) + up)
+        lo += more
+        if lo < more: hi++ end
     end
-    msb := (xhi >> (63 as u64)) as int
-    mut m := xhi >> ((msb + 9) as u64)
-    ex -= 1 - msb
-    if xlo == (0 as u64) and (xhi & (0x1FF as u64)) == (0 as u64) and
-        (m & (3 as u64)) == (1 as u64):
-        ret false
-    end
+    msb := (hi >> (63 as u64)) as int
+    shift := (msb + 9) as u64
+    mut m := hi >> shift
+    mut ex := ((((217706 * exp10) >> 16) + 1086) - clz) + msb
     if ex < 1:
         if ex < -52:
             ret false
@@ -216,6 +199,10 @@ func _eisel_lemire(man: u64, exp10: int, out &: u64): bool:
         m >>= (1 as u64)
         out = m
         ret m != (0 as u64)
+    end
+    if lo <= (1 as u64) and (m & (3 as u64)) == (1 as u64) and exp10 >= TIE_MIN and
+        exp10 <= TIE_MAX and (m << shift) == hi:
+        m--
     end
     m += m & (1 as u64)
     m >>= (1 as u64)

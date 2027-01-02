@@ -260,6 +260,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - Faster number conversion in `conv`: parsing clean decimal input takes one pass, and integers and floats are turned into text with fewer operations. The results and error messages are the same. Printing floats with up to four decimals got faster again.
 
+- `cpu.lanes` has `FirstBit` (`نخستین بیت`): the place of the lowest set bit of a `u64`, 64 for 0. It is one `tzcnt` on x86-64 in the native and LLVM backends and ordinary code elsewhere. `memchr`, `strlen` and `strstr` of the built-in libc use it, which makes short searches whose result leads to the next one take 0.76, 0.86 and 0.85 of the time.
 - `print` and `println` reserve the output buffer once for each statement and write integers, and floats with up to four decimals, straight into it, on the LLVM and native backends. `str` values are copied into the same buffer after one length read, and `mem.Copy` with a size written as a number is copied in place instead of calling a function. The output is the same.
 
 - Faster `matrix.MatMul` for small matrices and for sizes that are not a multiple of 4x8: the leftover columns are computed four at a time. The results are the same bit for bit.

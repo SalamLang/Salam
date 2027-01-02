@@ -5,7 +5,6 @@ if (SALAM_ARCH_X64 or SALAM_ARCH_ARM64) and not defined(SALAM_JS) and not SALAM_
         SALAM_MEMCHECK
     ):
     const NUL8 := 0x3000000000000000
-    const MAN_ROOM := 1800000000000000000
 
     inline func _in_page(at: u64): bool:
         ret (at & (4095 as u64)) <= (4088 as u64)
@@ -71,86 +70,111 @@ if (SALAM_ARCH_X64 or SALAM_ARCH_ARM64) and not defined(SALAM_JS) and not SALAM_
         ret 0
     end
 
+    inline pure func _sign_bit(neg: bool): u64: ret (neg ? 1 as u64 : 0 as u64) << (63 as u64) end
+
+    func _take_digits(p: u64, k &: u64, man &: u64): bool:
+        head := man
+        from := k
+        until k - from < (24 as u64) and _in_page(p + k):
+            x := _get8(p + k)
+            others := _other_marks(x)
+            if others != (0 as u64):
+                n := _low_bytes(others)
+                man = (man * TENS[n as int]) + _join_first(x, n)
+                k += n
+                ret k - from < (20 as u64) and head < TENS[((19 as u64) - (k - from)) as int]
+            end
+            man = (man * (100000000 as u64)) + _join8(x)
+            k += 8 as u64
+        end
+        ret false
+    end
+
+    func _scan_exponent(p: u64, k &: u64, exp &: int): bool:
+        sign := _get_digit(p + k) + (48 as u32)
+        if sign == (45 as u32) or sign == (43 as u32): k++ end
+        mut e := 0
+        mut d := _get_digit(p + k)
+        if d > (9 as u32): ret false end
+        until d < (10 as u32) and e < 1000:
+            e = (e * 10) + (d as int)
+            k++
+            d = _get_digit(p + k)
+        end
+        exp += sign == (45 as u32) ? -e : e
+        ret true
+    end
+
+    func _scan_rest(p: u64, from: u64, head: u64, places: int, neg: bool, v &: f64): bool:
+        mut k := from
+        mut man := head
+        if not _take_digits(p, k, man): ret false end
+        mut exp := ((from as int) - (k as int)) - places
+        mut c := _get_digit(p + k) + (48 as u32)
+        if c == (101 as u32) or c == (69 as u32):
+            k++
+            if not _scan_exponent(p, k, exp): ret false end
+            c = _get_digit(p + k) + (48 as u32)
+        end
+        if c != (0 as u32): ret false end
+        mut bits := 0 as u64
+        if man == (0 as u64) or not _eisel_lemire(man, exp, bits): ret false end
+        v = _bits_f64(bits | _sign_bit(neg))
+        ret true
+    end
+
+    func _scan_long(p: u64, neg: bool, v &: f64): bool:
+        mut k := 0 as u64
+        mut man := 0 as u64
+        if not _take_digits(p, k, man): ret false end
+        if _get_digit(p + k) + (48 as u32) == (46 as u32): ret _scan_rest(p, k + (1 as u64), man, 0, neg, v) end
+        ret _scan_rest(p, k, man, 0, neg, v)
+    end
+
     func _scan_plain(sp: i8*, v &: f64): bool:
         neg := sp[0] as int == 45
         p := (sp as u64) + (neg ? 1 as u64 : 0 as u64)
-        if not _in_page(p):
-            ret false
-        end
+        if not _in_page(p): ret false end
         x := _get8(p)
-        n := _digits_in(x)
-        if n == (0 as u64) or n == (8 as u64):
-            ret false
-        end
-        mut man := 0 as u64
-        mut c := n
+        others := _other_marks(x)
+        if others == (0 as u64): ret _scan_long(p, neg, v) end
+        n := _low_bytes(others)
+        if n == (0 as u64): ret false end
         end_c := _byte_of(x, n)
+        mut man := 0 as u64
+        mut places := 0
         if end_c == (30 as u64):
             unit := (1 as u64) << (n * (8 as u64))
             low := x & (unit - (1 as u64))
-            mut d := low | ((x >> (8 as u64)) & ((0 as u64) - unit))
-            c = _digits_in(d | (NUL8 as u64))
+            d := low | ((x >> (8 as u64)) & ((0 as u64) - unit))
+            mut c := _digits_in(d | (NUL8 as u64))
+            mut ending := _byte_of(d, c)
             if c < (7 as u64):
-                if c == n or _byte_of(d, c) != (48 as u64):
-                    ret false
-                end
                 man = _join_first(d, c)
             else:
-                if not _in_page(p + (8 as u64)):
-                    ret false
-                end
+                if not _in_page(p + (8 as u64)): ret false end
                 y := _get8(p + (8 as u64))
-                next := y & (255 as u64)
-                if next < (10 as u64):
-                    man = _join8((d & (0xFFFFFFFFFFFFFF as u64)) | (next << (56 as u64)))
-                    d = y >> (8 as u64)
-                    c = _digits_in(d | (NUL8 as u64))
-                    man = (man * TENS[c as int]) + _join_first(d, c)
-                    if c < (7 as u64):
-                        if _byte_of(d, c) != (48 as u64):
-                            ret false
-                        end
-                        c += 8 as u64
-                    else:
-                        c = 15 as u64
-                        mut e := _get_digit(p + (16 as u64))
-                        until e < (10 as u32):
-                            if man >= (MAN_ROOM as u64):
-                                ret false
-                            end
-                            man = (man * (10 as u64)) + (e as u64)
-                            c++
-                            e = _get_digit(p + c + (1 as u64))
-                        end
-                        if (e + (48 as u32)) != (0 as u32):
-                            ret false
-                        end
-                    end
+                ending = y & (255 as u64)
+                if ending < (10 as u64):
+                    rest := (y >> (8 as u64)) | (NUL8 as u64)
+                    more := _digits_in(rest)
+                    man = _join8((d & (0xFFFFFFFFFFFFFF as u64)) | (ending << (56 as u64)))
+                    man = (man * TENS[more as int]) + _join_first(rest, more)
+                    c += more + (1 as u64)
+                    ending = more < (7 as u64) ? _byte_of(rest, more) : (1 as u64)
                 else:
-                    if n == (7 as u64) or next != (48 as u64):
-                        ret false
-                    end
-                    man = _join_first(d, 7 as u64)
+                    man = _join_first(d, c)
                 end
             end
-        else:
-            if end_c != (48 as u64):
-                ret false
+            places = (c - n) as int
+            if ending != (48 as u64):
+                ret _scan_rest(p, c + (1 as u64), man, places, neg, v)
             end
+        else:
             man = _join_first(x, n)
+            if end_c != (48 as u64): ret _scan_rest(p, n, man, 0, neg, v) end
         end
-        places := (c - n) as int
-        mut r := 0.0
-        if man <= (HIDDEN_BIT as u64) << (1 as u64) and places <= 22:
-            r = ((man as i64) as f64) / _F10[places]
-        else:
-            mut bits := 0 as u64
-            if not _eisel_lemire(man, -places, bits):
-                ret false
-            end
-            r = _bits_f64(bits)
-        end
-        v = neg ? -r : r
+        v = _bits_f64(_f64_bits(((man as i64) as f64) / _F10[places]) | _sign_bit(neg))
         ret true
     end
 else:

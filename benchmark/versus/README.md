@@ -49,8 +49,11 @@ export BVR_ZSTD_FRAME=/path/to/blood/bench/bvr/fixtures/zstd_frame.bin
 ```
 
 A row that Blood writes with its standard library uses `std` here. Where `std` has no such function
-(unsigned parse, popcount, UTF-8 check), or where it would measure the text again on every call
-(search from an offset), the port has a short local function instead.
+(popcount, UTF-8 check), or where it would measure the text again on every call (search from an
+offset), the port has a short local function instead. In `str_to_u64` Blood's parser returns an error
+that the row catches, while the port calls `conv.ParseUintOr`, which takes a fallback value. With
+`try conv.ParseUint(text) catch 0` the row takes 1.96 times as long as Blood, with the fallback 1.60
+times (22 paired runs, generic x86-64).
 
 ## Rules
 

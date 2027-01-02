@@ -55,44 +55,57 @@ if (SALAM_ARCH_X64 or SALAM_ARCH_ARM64) and not defined(SALAM_JS):
         ret (w >> (1 as u64)) >> ((63 as u64) - sign)
     end
 
-    func _write_mag(x: u64, neg: bool, at: u64): int:
+    inline pure func _bcd4(v: u64): u64:
+        q := (v * (5243 as u64)) >> (19 as u64)
+        y := (v << (16 as u64)) - (q * (6553599 as u64))
+        t := ((y * (103 as u64)) >> (10 as u64)) & (0xF000F as u64)
+        ret (y << (8 as u64)) - (t * (2559 as u64))
+    end
+
+    func _write_digits(x: u64, at: u64): int:
         q := x / (100000000 as u64)
         tail := _bcd8((x - (q * (100000000 as u64))) as u32)
-        sign := neg ? 8 as u64 : 0 as u64
-        dash := neg ? 45 as u64 : 0 as u64
-        mut n := 8 as u64
-        mut w0 := 0 as u64
-        mut w1 := 0 as u64
-        mut w2 := 0 as u64
-        if q == (0 as u64):
-            skip := _low_bytes(tail | ((1 as u64) << (56 as u64))) * (8 as u64)
-            n -= skip >> (3 as u64)
-            w0 = (tail | (ZEROS8 as u64)) >> skip
-        else q < (100000000 as u64):
-            h := _bcd8(q as u32)
-            z := tail | (ZEROS8 as u64)
-            skip := _low_bytes(h | ((1 as u64) << (56 as u64))) * (8 as u64)
-            w0 = ((h | (ZEROS8 as u64)) >> skip) | ((z << ((56 as u64) - skip)) << (8 as u64))
-            w1 = z >> skip
-            n = (16 as u64) - (skip >> (3 as u64))
-        else:
+        z := tail | (ZEROS8 as u64)
+        if q >= (100000000 as u64):
             top := q / (100000000 as u64)
             mid := _bcd8((q - (top * (100000000 as u64))) as u32) | (ZEROS8 as u64)
-            h := _bcd8(top as u32)
-            z := tail | (ZEROS8 as u64)
-            skip := _low_bytes(h | ((1 as u64) << (56 as u64))) * (8 as u64)
+            h := _bcd4(top)
+            zeros := _low_bytes(h)
+            skip := (zeros * (8 as u64)) + (32 as u64)
             room := (64 as u64) - skip
-            w0 = ((h | (ZEROS8 as u64)) >> skip) | (mid << room)
-            w1 = (mid >> skip) | (z << room)
-            w2 = z >> skip
-            n = (24 as u64) - (skip >> (3 as u64))
+            _put8(at, (((h << (32 as u64)) | (ZEROS8 as u64)) >> skip) | (mid << room))
+            _put8(at + (8 as u64), (mid >> skip) | (z << room))
+            _put8(at + (16 as u64), z >> skip)
+            ret ((20 as u64) - zeros) as int
         end
-        _put8(at, (w0 << sign) | dash)
-        _put8(at + (8 as u64), (w1 << sign) | _spill(w0, sign))
+        if q == (0 as u64):
+            zeros := _low_bytes(tail | ((1 as u64) << (56 as u64)))
+            _put8(at, z >> (zeros * (8 as u64)))
+            _put8(at + (8 as u64), 0 as u64)
+            ret ((8 as u64) - zeros) as int
+        end
+        h := _bcd8(q as u32)
+        zeros := _low_bytes(h | ((1 as u64) << (56 as u64)))
+        skip := zeros * (8 as u64)
+        w := (z << ((56 as u64) - skip)) << (8 as u64)
+        _put8(at, ((h | (ZEROS8 as u64)) >> skip) | w)
+        _put8(at + (8 as u64), z >> skip)
         if x >= (SHORT_MAX as u64):
-            _put8(at + (16 as u64), (w2 << sign) | _spill(w1, sign))
+            _put8(at + (16 as u64), 0 as u64)
         end
-        ret (n + (sign >> (3 as u64))) as int
+        ret ((16 as u64) - zeros) as int
+    end
+
+    func _write_mag(x: u64, neg: bool, at: u64): int:
+        n := _write_digits(x, at)
+        if not neg: ret n end
+        p := (at as void*) as u64*
+        w0 := p[0]
+        w1 := p[1]
+        if x >= (SHORT_MAX as u64): p[2] = (p[2] << (8 as u64)) | (w1 >> (56 as u64)) end
+        p[1] = (w1 << (8 as u64)) | (w0 >> (56 as u64))
+        p[0] = (w0 << (8 as u64)) | (45 as u64)
+        ret n + 1
     end
 
     func _format_mag(x: u64, neg: bool): str:

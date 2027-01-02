@@ -635,6 +635,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- C backend: a program that calls `DeepCopy` builds again when a package it uses turns a struct with a `dyn` field into another `dyn`, as `db` does. The C compiler reported "no member named `_u___dcopy`".
 - A local variable or parameter with the name of an imported package, such as `mem` or `os`, no longer gets a false E146 when one of its methods is called.
 - On the C backend, the receiver of a method call and the function value of a call run before the arguments, as on the other backends. In `make().Two(a(), b())` the call to `make()` ran after `a()` and `b()`.
 - C backend, `--asan` and `salam test --leaks`: a program no longer fails to build with "static declaration follows non-static declaration" when a generic function calls a `pub inline` function of another package that uses a private helper there, such as `str.BufAppend`.

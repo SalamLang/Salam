@@ -267,8 +267,9 @@ const types = {
   });
   ok(oneLine < 3, "the close button sits on the tab's line");
   await p.keyboard.type("first");
-  const mainBefore = await p.evaluate(() => {
+  const mainBefore = await p.evaluate(async () => {
     document.querySelector("#tabs .tab[data-tab='-1']").click();
+    await new Promise((done) => setTimeout(done, 0));
     return document.getElementById("code").value;
   });
   await p.click("#tabs .tab[data-tab='0']");

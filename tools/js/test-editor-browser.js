@@ -67,9 +67,12 @@ async function setCode(page, text) {
   await page.evaluate((t) => {
     const c = document.querySelector("#code");
     c.value = t;
-    c.dispatchEvent(new InputEvent("input", { inputType: "insertFromPaste" }));
-    c.scrollTop = 0;
-    c.scrollLeft = 0;
+    c.dispatchEvent(
+      new InputEvent("input", { bubbles: true, inputType: "insertFromPaste" }),
+    );
+    const view = document.querySelector("#edwrap");
+    view.scrollTop = 0;
+    view.scrollLeft = 0;
   }, text);
   await page.waitForTimeout(150);
 }
@@ -194,24 +197,35 @@ server.listen(0, "127.0.0.1", async () => {
   await page.mouse.move(box.x + box.w / 2, box.y + box.h / 2);
   for (let i = 0; i < 30; i++) await page.mouse.wheel(0, 2000);
   await page.waitForTimeout(200);
-  const sc = await page.evaluate(() => {
-    const c = document.querySelector("#code");
-    return {
-      top: c.scrollTop,
-      hl: document.querySelector("#hl").scrollTop,
-      tr: document.querySelector("#ln-inner").style.transform,
-    };
-  });
-  check("the wheel scrolls the code", sc.top > 1000, sc.top);
+  const places = () =>
+    page.evaluate(() => {
+      const view = document.querySelector("#edwrap");
+      const box = (e) => e.getBoundingClientRect();
+      const code = box(document.querySelector("#code"));
+      const colours = box(document.querySelector("#hl"));
+      const numbers = box(document.querySelector("#ln"));
+      return {
+        top: view.scrollTop,
+        left: view.scrollLeft,
+        code: [code.x, code.y],
+        colours: [colours.x, colours.y],
+        row: box(document.querySelectorAll(".ln-row")[0]).y,
+        line: box(document.querySelector("#hl .cl")).y,
+        numbers: numbers.x - box(view).x,
+      };
+    });
+  const same = (a, b) => a.every((v, i) => Math.abs(v - b[i]) < 1);
+  const down = await places();
+  check("the wheel scrolls the code", down.top > 1000, down.top);
   check(
-    "the highlight follows the scroll",
-    Math.abs(sc.top - sc.hl) < 1,
-    sc.top + " vs " + sc.hl,
+    "the colours lie on the text after a scroll",
+    same(down.code, down.colours),
+    JSON.stringify(down),
   );
   check(
-    "the line numbers follow the scroll",
-    sc.tr === "translateY(-" + sc.top + "px)",
-    sc.tr,
+    "the line numbers stay beside their lines after a scroll",
+    Math.abs(down.row - down.line) < 1,
+    JSON.stringify(down),
   );
   const near = rows - 5;
   await clickLine(near, 300);
@@ -224,14 +238,16 @@ server.listen(0, "127.0.0.1", async () => {
   await page.mouse.move(box.x + box.w / 2, box.y + box.h / 2);
   for (let i = 0; i < 10; i++) await page.mouse.wheel(3000, 0);
   await page.waitForTimeout(200);
-  const sx = await page.evaluate(() => [
-    document.querySelector("#code").scrollLeft,
-    document.querySelector("#hl").scrollLeft,
-  ]);
+  const aside = await places();
   check(
-    "the highlight follows a sideways scroll",
-    sx[0] > 0 && Math.abs(sx[0] - sx[1]) < 1,
-    sx.join(" vs "),
+    "the colours lie on the text after a sideways scroll",
+    aside.left > 0 && same(aside.code, aside.colours),
+    JSON.stringify(aside),
+  );
+  check(
+    "the line numbers stay at the side during a sideways scroll",
+    Math.abs(aside.numbers) < 1,
+    JSON.stringify(aside),
   );
 
   await page.click('#lang-seg [data-value="fa"]');
@@ -339,8 +355,9 @@ server.listen(0, "127.0.0.1", async () => {
       await page.click("#run");
       await settled();
       for (const tab of ["html", "css", "js", "run"]) {
-        const got = await page.evaluate((t) => {
+        const got = await page.evaluate(async (t) => {
           document.querySelector('#view-seg [data-value="' + t + '"]').click();
+          await new Promise((done) => setTimeout(done, 0));
           return {
             status: document.querySelector("#status").className,
             text: document.querySelector("#output").textContent,
@@ -436,12 +453,12 @@ server.listen(0, "127.0.0.1", async () => {
       return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
     });
     const cols = () =>
-      page.$eval("#main-split", (e) => e.style.getPropertyValue("--pane-a"));
+      page.$eval("html", (e) => e.style.getPropertyValue("--pane-a"));
     const dragClasses = () =>
       page.evaluate(
         () =>
           document.querySelector("#gutter").classList.contains("dragging") ||
-          document.querySelector("#main-split").classList.contains("resizing"),
+          document.body.classList.contains("resizing"),
       );
     const before = await cols();
     await page.mouse.move(g.x, g.y);
@@ -859,6 +876,57 @@ server.listen(0, "127.0.0.1", async () => {
       got.query ===
         "?lang=" + stored + "&mode=" + (other === "layout" ? "layout" : "code"),
       JSON.stringify(got),
+    );
+    await context.close();
+  }
+
+  {
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+    });
+    const fa = await context.newPage();
+    await fa.goto(url + "?lang=fa&mode=code", { waitUntil: "load" });
+    await fa.waitForFunction(() =>
+      /\S/.test(document.querySelector("#output").textContent),
+    );
+    await fa.fill("#code", "تابع اصلی:\n    سرچاپ نام\nپایان\n");
+    await fa.waitForSelector("#output.error");
+    const seen = await fa.evaluate(() => {
+      const style = (query) => getComputedStyle(document.querySelector(query));
+      const left = (node, from, to) => {
+        const range = document.createRange();
+        range.setStart(node, from);
+        range.setEnd(node, to);
+        return range.getBoundingClientRect();
+      };
+      const walk = document.createTreeWalker(
+        document.querySelector("#output"),
+        NodeFilter.SHOW_TEXT,
+      );
+      const first = left(walk.nextNode(), 0, 4);
+      const pane = document.querySelector("#output").getBoundingClientRect();
+      return {
+        font: style("body").fontFamily,
+        color: style("#controls").color === style("body").color,
+        code: style("#code").unicodeBidi,
+        line: style("#hl .cl").unicodeBidi,
+        gap: pane.right - first.right,
+      };
+    });
+    check(
+      "the page keeps its font and text colour",
+      seen.font.includes("Vazirmatn") && seen.color,
+      JSON.stringify(seen),
+    );
+    check(
+      "a Persian line keeps its indent and its colon in place",
+      seen.code === "isolate" && seen.line === "isolate",
+      JSON.stringify(seen),
+    );
+    check(
+      "a Persian error starts at the right edge",
+      seen.gap < 40,
+      JSON.stringify(seen),
     );
     await context.close();
   }

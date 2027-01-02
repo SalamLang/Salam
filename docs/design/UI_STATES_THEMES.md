@@ -7,9 +7,9 @@ are allocated here from E172 and W172 on; E167 to E169 stay reserved. If a
 code is taken by the time a step lands, renumber it in the table of the PR
 that lands it and in this file.
 
-The two sections come from one finding: the editor playground
-(`editor/page.salam`, `app.salam`, `anim.salam`) cannot be written in the
-standard today. It toggles class names from code (`seg-btn active`,
+The two sections come from one finding: when this was written, the editor
+playground could not be written in the standard. (Since then its interface
+moved to page state: `editor/page.salam` and `ui.salam`.) It toggled class names from code (`seg-btn active`,
 `toggle on`), uses descendant selectors (`:root[data-theme="light"] .dd-item`),
 keeps `@media` rules in a raw string, recolours icons with `mask-image`, sets
 CSS custom properties from script, and picks light or dark colours with a

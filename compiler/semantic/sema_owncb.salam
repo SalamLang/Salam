@@ -25,17 +25,25 @@ const OCB_GROW := 1
 const OCB_UNKNOWN := 2
 const OCB_GROW_KEEP := 3
 const OCB_HOPS := 8
+const OCB_COPIES := 4
 
 struct OcbWalk:
     pub grown: Vector<str> = Vector {}
-    pub grown_at: Vector<int> = Vector {}
+    pub first_at: Vector<int> = Vector {}
+    pub site_of: Vector<int> = Vector {}
+    pub site: Vector<int> = Vector {}
+    pub log: Vector<int> = Vector {}
     pub set: Vector<str> = Vector {}
     pub set_at: Vector<int> = Vector {}
     pub back: Vector<str> = Vector {}
-    pub back_at: Vector<int> = Vector {}
     pub back_call: Vector<int> = Vector {}
     pub seen: Vector<str> = Vector {}
+    pub seen_from: Vector<int> = Vector {}
+    pub seen_to: Vector<int> = Vector {}
     pub step: int = 0
+    pub here: int = 0
+    pub level: int = 0
+    pub copies: int = 0
     pub ok: bool = true
 end
 
@@ -578,9 +586,97 @@ func ocb_within(path: str, top: str): bool:
     ret str.Len(top) == 0 or str.Equals(path, top) or str.StartsWith(path, co.Share(top + "."))
 end
 
+func ocb_walk_free(w &: OcbWalk):
+    w.grown.Free()
+    w.first_at.Free()
+    w.site_of.Free()
+    w.site.Free()
+    w.log.Free()
+    w.set.Free()
+    w.set_at.Free()
+    w.back.Free()
+    w.back_call.Free()
+    w.seen.Free()
+    w.seen_from.Free()
+    w.seen_to.Free()
+end
+
 func ocb_grow(w &: OcbWalk, path: str):
-    w.grown.Push(path)
-    w.grown_at.Push(w.step)
+    mut g := -1
+    repeat w.grown.Len() in i:
+        if str.Equals(w.grown.Get(i), path):
+            g = i
+        end
+    end
+    if g < 0:
+        g = w.grown.Len()
+        w.grown.Push(path)
+        w.first_at.Push(w.step)
+    end
+    w.log.Push(g)
+    mut known := false
+    repeat w.site.Len() in k:
+        if w.site.Get(k) == w.here and w.site_of.Get(k) == g:
+            known = true
+        end
+    end
+    if not known:
+        w.site.Push(w.here)
+        w.site_of.Push(g)
+    end
+end
+
+func ocb_again(w &: OcbWalk, i: int):
+    from := w.seen_from.Get(i)
+    end_at := w.seen_to.Get(i)
+    repeat w.grown.Len() in g:
+        mut hit := false
+        mut k := from
+        until k < end_at and not hit:
+            hit = w.log.Get(k) == g
+            k++
+        end
+        if hit:
+            ocb_grow(w, w.grown.Get(g))
+        end
+    end
+end
+
+func ocb_was_set(w &: OcbWalk, g: int): bool:
+    repeat w.set.Len() in j:
+        if w.set_at.Get(j) < w.first_at.Get(g) and ocb_within(w.grown.Get(g), w.set.Get(j)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ocb_enter(s &: Sema, a &: at.Ast, d: int, slot: int, path: str, w &: OcbWalk):
+    body := at.At(a, d).a
+    if slot == 0 or at.At(a, at.Child(a, d, slot - 1)).is_ref:
+        w.level++
+        ocb_walk(s, a, body, slot == 0 ? "this" : at.At(a, at.Child(a, d, slot - 1)).name, path, w)
+        w.level--
+        ret
+    end
+    if w.copies >= OCB_COPIES:
+        w.ok = false
+        ret
+    end
+    mut own := OcbWalk {}
+    own.level = 1
+    own.copies = w.copies + 1
+    ocb_walk(s, a, body, at.At(a, at.Child(a, d, slot - 1)).name, path, own)
+    if own.ok:
+        repeat own.grown.Len() in g:
+            if not ocb_was_set(own, g):
+                ocb_grow(w, own.grown.Get(g))
+            end
+        end
+    else:
+        w.ok = false
+    end
+    ocb_walk_free(own)
 end
 
 func ocb_follow(
@@ -591,16 +687,6 @@ func ocb_follow(
         w.ok = false
         ret
     end
-    key := co.Share(d + ":" + slot + ":" + path)
-    if ow_str_in(w.seen, key):
-        repeat w.grown.Len() in i:
-            if ocb_within(w.grown.Get(i), path):
-                ocb_grow(w, w.grown.Get(i))
-            end
-        end
-        ret
-    end
-    w.seen.Push(key)
     if held:
         effect := ow_effect(s, call, slot)
         if ow_arg_kept(s, call, slot) or (effect != SU_READ and effect != SU_GROW):
@@ -610,8 +696,19 @@ func ocb_follow(
         end
         ret
     end
-    name := slot == 0 ? "this" : at.At(a, at.Child(a, d, slot - 1)).name
-    ocb_walk(s, a, at.At(a, d).a, name, path, w)
+    key := co.Share(d + ":" + slot + ":" + path)
+    repeat w.seen.Len() in i:
+        if str.Equals(w.seen.Get(i), key):
+            ocb_again(w, i)
+            ret
+        end
+    end
+    at_seen := w.seen.Len()
+    w.seen.Push(key)
+    w.seen_from.Push(w.log.Len())
+    w.seen_to.Push(0)
+    ocb_enter(s, a, d, slot, path, w)
+    w.seen_to.Set(at_seen, w.log.Len())
 end
 
 func ocb_plain(ts: str): bool:
@@ -628,20 +725,17 @@ func ocb_slot(a &: at.Ast, call: int, arg: int): int:
     ret 0
 end
 
-func ocb_handback(a &: at.Ast, call: int, path: str, w &: OcbWalk): bool:
+func ocb_handback(a &: at.Ast, call: int, path: str, w &: OcbWalk):
     callee := at.At(a, call).a
-    if callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER or
+    if w.level > 0 or callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER or
         not ow_is_container(at.At(a, at.At(a, callee).a).type_str):
-        ret false
+        ret
     end
     key := su_method_key(at.At(a, callee).name)
-    if not str.Equals(key, "set") and not str.Equals(key, "put"):
-        ret false
+    if str.Equals(key, "set") or str.Equals(key, "put"):
+        w.back.Push(path)
+        w.back_call.Push(call)
     end
-    w.back.Push(path)
-    w.back_at.Push(w.step)
-    w.back_call.Push(call)
-    ret true
 end
 
 func ocb_ref(s &: Sema, a &: at.Ast, pm &: SuParents, r: int, prefix: str, w &: OcbWalk):
@@ -688,18 +782,19 @@ func ocb_ref(s &: Sema, a &: at.Ast, pm &: SuParents, r: int, prefix: str, w &: 
         if by_value and ocb_plain(ts):
             ret
         end
-        if by_value and ocb_handback(a, p, path, w):
+        if by_value:
+            ocb_handback(a, p, path, w)
+            mut part := OcbWalk {}
+            part.level = w.level
+            part.copies = w.copies
+            ocb_follow(s, a, p, ocb_slot(a, p, top), path, ow_is_container(ts), part)
+            repeat part.ok ? part.grown.Len() : 0 in g:
+                ocb_grow(w, part.grown.Get(g))
+            end
+            ocb_walk_free(part)
             ret
         end
-        before := w.grown.Len()
         ocb_follow(s, a, p, ocb_slot(a, p, top), path, ow_is_container(ts), w)
-        if by_value and not w.ok:
-            until w.grown.Len() > before:
-                _dropped := w.grown.Pop()
-                _at := w.grown_at.Pop()
-            end
-            w.ok = true
-        end
         ret
     end
     recv := at.At(a, top).a
@@ -735,6 +830,9 @@ func ocb_walk(s &: Sema, a &: at.Ast, body: int, name: str, prefix: str, w &: Oc
     su_collect_refs(a, body, name, refs)
     each r in refs:
         w.step++
+        if w.level == 0:
+            w.here = r
+        end
         if w.ok:
             ocb_ref(s, a, pm, r, prefix, w)
         end
@@ -743,8 +841,9 @@ func ocb_walk(s &: Sema, a &: at.Ast, body: int, name: str, prefix: str, w &: Oc
     pm.Free()
 end
 
-func ocb_first(s &: Sema, o &: Ow, a &: at.Ast, cap: int, path: str): int:
-    decl := ocb_local(o, a, at.At(a, cap).name, true)
+func ocb_first(o &: Ow, a &: at.Ast, cap: int, path: str): int:
+    name := at.At(a, cap).name
+    decl := ocb_local(o, a, name, true)
     mut e := decl == 0 ? 0 : ow_strip_cast(a, at.At(a, decl).a)
     parts := str.Split(path, ".")
     each part in parts:
@@ -760,68 +859,142 @@ func ocb_first(s &: Sema, o &: Ow, a &: at.Ast, cap: int, path: str): int:
         e = next
     end
     parts.Free()
-    if e != 0 and at.KindOf(a, e) == at.AST_IDENTIFIER and su_call_decl(s, e) == 0:
-        row := ocb_local(o, a, at.At(a, e).name, true)
+    if e != 0 and at.KindOf(a, e) == at.AST_IDENTIFIER:
+        row := ocb_local(o, a, at.At(a, e).name, false)
         e = row == 0 ? 0 : ow_strip_cast(a, at.At(a, row).a)
     end
-    ret e
-end
-
-func ocb_owner(a &: at.Ast, e: int): int:
     if e == 0:
         ret 0
     end
-    k := at.KindOf(a, e)
-    if k == at.AST_INDEX:
-        ret at.At(a, e).a
+    if not o.pm_ready:
+        su_par_build(a, o.body, 0, o.pm)
+        o.pm_ready = true
     end
-    if k != at.AST_CALL or at.At(a, e).a == 0 or at.KindOf(a, at.At(a, e).a) != at.AST_MEMBER:
-        ret 0
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, o.body, name, refs)
+    each r in refs:
+        mut top := r
+        mut p := su_parent(o.pm, top)
+        until p != 0 and at.KindOf(a, p) == at.AST_MEMBER and at.At(a, p).a == top:
+            top = p
+            p = su_parent(o.pm, top)
+        end
+        if p != 0 and at.KindOf(a, p) == at.AST_ASSIGN and at.At(a, p).a == top and
+            ocb_within(path, ocb_chain(a, r, top, "")):
+            e = 0
+        end
     end
-    ret at.At(a, at.At(a, e).a).a
+    refs.Free()
+    ret e
 end
 
-func ocb_slot_of(a &: at.Ast, e: int): int:
-    at_index := at.KindOf(a, e) == at.AST_INDEX
-    if not at_index and at.ChildCount(a, e) == 0:
-        ret 0
-    end
-    ret ow_strip_cast(a, at_index ? at.At(a, e).b : at.Child(a, e, 0))
-end
-
-func ocb_restores(a &: at.Ast, first: int, store: int): bool:
-    from := ocb_owner(a, first)
-    home := ocb_owner(a, store)
-    if from == 0 or home == 0:
-        ret true
-    end
-    if at.KindOf(a, from) != at.AST_IDENTIFIER or at.KindOf(a, home) != at.AST_IDENTIFIER:
-        ret true
-    end
-    if not str.Equals(at.At(a, from).name, at.At(a, home).name):
+func ocb_same(o &: Ow, a &: at.Ast, lam: int, x: int, y: int): bool:
+    if x == 0 or y == 0 or at.KindOf(a, x) != at.KindOf(a, y):
         ret false
     end
-    old := ocb_slot_of(a, first)
-    now := ocb_slot_of(a, store)
-    if old == 0 or now == 0 or at.KindOf(a, old) != at.AST_LITERAL or
-        at.KindOf(a, now) != at.AST_LITERAL:
-        ret true
+    if at.KindOf(a, x) == at.AST_LITERAL:
+        ret at.At(a, x).value_kind == at.At(a, y).value_kind and
+            at.At(a, x).value_int == at.At(a, y).value_int and
+            str.Equals(at.At(a, x).value_str, at.At(a, y).value_str)
     end
-    ret at.At(a, old).value_int == at.At(a, now).value_int and
-        str.Equals(at.At(a, old).value_str, at.At(a, now).value_str)
+    name := at.At(a, x).name
+    ret at.KindOf(a, x) == at.AST_IDENTIFIER and str.Equals(name, at.At(a, y).name) and
+        ocb_local(o, a, name, false) != 0 and not ocb_named(a, lam, name)
 end
 
-func ocb_kept(s &: Sema, o &: Ow, a &: at.Ast, w &: OcbWalk, cap: int, i: int): bool:
-    path := w.grown.Get(i)
-    when := w.grown_at.Get(i)
-    repeat w.set.Len() in j:
-        if w.set_at.Get(j) < when and ocb_within(path, w.set.Get(j)):
+func ocb_restores(o &: Ow, a &: at.Ast, lam: int, first: int, store: int): bool:
+    if first == 0 or at.KindOf(a, first) != at.AST_CALL or at.ChildCount(a, first) == 0 or
+        at.ChildCount(a, store) == 0 or at.KindOf(a, at.At(a, first).a) != at.AST_MEMBER:
+        ret false
+    end
+    getter := at.At(a, at.At(a, first).a)
+    from := getter.a
+    home := at.At(a, at.At(a, store).a).a
+    if not str.Equals(su_method_key(getter.name), "get") or at.KindOf(a, from) != at.AST_IDENTIFIER or
+        at.KindOf(a, home) != at.AST_IDENTIFIER or not ow_is_container(at.At(a, from).type_str):
+        ret false
+    end
+    name := at.At(a, from).name
+    if not str.Equals(name, at.At(a, home).name) or ocb_named(a, lam, name) or
+        ocb_local(o, a, name, true) == 0:
+        ret false
+    end
+    ret ocb_same(
+        o, a, lam, ow_strip_cast(a, at.Child(a, first, 0)), ow_strip_cast(a, at.Child(a, store, 0))
+    )
+end
+
+func ocb_leaves(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.At(a, nid)
+    k := n.kind
+    if k == at.AST_RETURN or k == at.AST_BREAK or k == at.AST_CONTINUE:
+        ret true
+    end
+    if k == at.AST_LAMBDA:
+        ret false
+    end
+    if ocb_leaves(a, n.a) or ocb_leaves(a, n.b) or ocb_leaves(a, n.c) or ocb_leaves(a, n.d):
+        ret true
+    end
+    repeat at.ChildCount(a, nid) in i:
+        if ocb_leaves(a, at.Child(a, nid, i)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ocb_always(a &: at.Ast, pm &: SuParents, w &: OcbWalk, g: int, store: int): bool:
+    up := su_parent(pm, store)
+    stmt := up != 0 and at.KindOf(a, up) == at.AST_EXPR_STMT ? up : store
+    blk := su_parent(pm, stmt)
+    if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK:
+        ret false
+    end
+    mut before := 0
+    mut passed := false
+    repeat at.ChildCount(a, blk) in i:
+        child := at.Child(a, blk, i)
+        if child == stmt:
+            passed = true
+        end
+        if passed or child == 0:
+            continue
+        end
+        mut grows := false
+        repeat w.site.Len() in k:
+            if w.site_of.Get(k) == g and ocg_within(pm, w.site.Get(k), child):
+                before++
+                grows = true
+            end
+        end
+        if (grows or before > 0) and ocb_leaves(a, child):
             ret false
         end
     end
+    mut all := 0
+    repeat w.site_of.Len() in q:
+        if w.site_of.Get(q) == g:
+            all++
+        end
+    end
+    ret before == all
+end
+
+func ocb_kept(
+    o &: Ow, a &: at.Ast, w &: OcbWalk, pm &: SuParents, lam: int, cap: int, g: int
+): bool:
+    if ocb_was_set(w, g):
+        ret false
+    end
+    path := w.grown.Get(g)
     repeat w.back.Len() in k:
-        if w.back_at.Get(k) > when and str.Equals(path, w.back.Get(k)) and
-            ocb_restores(a, ocb_first(s, o, a, cap, path), w.back_call.Get(k)):
+        store := w.back_call.Get(k)
+        if str.Equals(path, w.back.Get(k)) and ocb_always(a, pm, w, g, store) and
+            ocb_restores(o, a, lam, ocb_first(o, a, cap, path), store):
             ret false
         end
     end
@@ -840,22 +1013,18 @@ func ocb_members(s &: Sema, o &: Ow, a &: at.Ast, lam: int, cap: int, out &: Vec
         mut w := OcbWalk {}
         ocb_walk(s, a, body, name, "", w)
         o.cbm.Put(key, o.cbp.Len())
-        if w.ok:
+        if w.ok and w.grown.Len() > 0:
+            mut pm := SuParents {}
+            su_par_build(a, body, 0, pm)
             repeat w.grown.Len() in g:
-                if ocb_kept(s, o, a, w, cap, g):
+                if ocb_kept(o, a, w, pm, lam, cap, g):
                     o.cbp.Push(w.grown.Get(g))
                 end
             end
+            pm.Free()
         end
         o.cbp.Push("")
-        w.grown.Free()
-        w.grown_at.Free()
-        w.set.Free()
-        w.set_at.Free()
-        w.back.Free()
-        w.back_at.Free()
-        w.back_call.Free()
-        w.seen.Free()
+        ocb_walk_free(w)
     end
     mut i := o.cbm.Get(key)
     until str.Len(o.cbp.Get(i)) > 0:

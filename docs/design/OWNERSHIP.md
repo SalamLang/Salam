@@ -221,12 +221,15 @@ fields: `holder.items.Push(n)` in the lambda counts as growth of
 functions those call, each one read once. Setting another field, such as
 `holder.count = n`, changes nothing. These are not reported:
 
-- growth of a field that the lambda or a called function has assigned before,
-  because it may then belong to the new container;
-- growth that is followed by a `Set` or `Put` of the field into a container,
-  as in `grid.Set(0, holder.items)`, because the grown container is handed
-  back. When the struct was made from an element of a named container, it has to
-  be the same container, and the same slot if both slots are literals.
+- growth of a field that the lambda, a method or a function that gets the
+  struct by reference has assigned before, because it may then belong to the new
+  container;
+- growth that the lambda itself stores back with `Set` or `Put`, as in
+  `grid.Set(0, holder.items)`. The store has to run every time after the growth
+  (the same block or the one around it, with no `ret`, `break` or `continue` in
+  between), and it has to go to the element that the struct was made from: the
+  same container and the same slot, written as the same literal or the same name
+  that never changes.
 
 The struct is not followed when the lambda assigns it as a whole, copies it to
 another name, takes its address, uses it in a nested lambda, or passes it to a

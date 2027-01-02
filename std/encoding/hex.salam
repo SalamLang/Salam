@@ -14,6 +14,7 @@
 package encoding
 
 import mem
+import cpu.lanes
 
 if SALAM_ARCH_X64 or SALAM_ARCH_ARM64:
     const HEX_TOPS := 0x8080808080808080 as u64
@@ -43,10 +44,10 @@ if SALAM_ARCH_X64 or SALAM_ARCH_ARM64:
         ret (x | (x >> 16)) as u32
     end
 
-    func _hex_encode_words(out: void*, data: void*, n: int): int:
+    func _hex_encode_words(out: void*, data: void*, start: int, n: int): int:
         from := data as i64
         into := out as i64
-        mut i := 0
+        mut i := start
         until i + 4 <= n:
             word := (from + i as i64) as u32*
             text := (into + (i as i64) * 2) as u64*
@@ -56,10 +57,10 @@ if SALAM_ARCH_X64 or SALAM_ARCH_ARM64:
         ret i
     end
 
-    func _hex_decode_words(out: void*, text: void*, n: int): int:
+    func _hex_decode_words(out: void*, text: void*, start: int, n: int): int:
         from := text as i64
         into := out as i64
-        mut i := 0
+        mut i := start
         until i + 4 <= n:
             word := (from + (i as i64) * 2) as u64*
             w := word[0]
@@ -71,9 +72,55 @@ if SALAM_ARCH_X64 or SALAM_ARCH_ARM64:
         ret i
     end
 else:
-    func _hex_encode_words(_out: void*, _data: void*, _n: int): int: ret 0 end
+    func _hex_encode_words(_out: void*, _data: void*, start: int, _n: int): int: ret start end
 
-    func _hex_decode_words(_out: void*, _text: void*, _n: int): int: ret 0 end
+    func _hex_decode_words(_out: void*, _text: void*, start: int, _n: int): int: ret start end
+end
+
+if SALAM_ARCH_X64:
+    inline func _hex_all(b: int): u128:
+        w := (b as u64) * (0x0101010101010101 as u64)
+        ret lanes.Join(w, w)
+    end
+
+    inline func _hex_letters(d: u128): u128:
+        ret lanes.Add8(lanes.Add8(d, _hex_all(48)), lanes.Gt8(d, _hex_all(9)) & _hex_all(39))
+    end
+
+    func _hex_encode_blocks(out: void*, data: void*, n: int): int:
+        mut i := 0
+        until i + 16 <= n:
+            x := lanes.Load(data, i as i64)
+            high := lanes.Shr16(x, 4) & _hex_all(15)
+            low := x & _hex_all(15)
+            lanes.Store(out, (i as i64) * 2, _hex_letters(lanes.ZipLow8(high, low)))
+            lanes.Store(out, (i as i64) * 2 + 16, _hex_letters(lanes.ZipHigh8(high, low)))
+            i += 16
+        end
+        ret i
+    end
+
+    inline func _hex_values(x: u128): u128:
+        digits := lanes.Sub8(lanes.SubSat8(lanes.Add8(x, _hex_all(0xC6)), _hex_all(6)), _hex_all(0xF0))
+        letters := ~lanes.SubSat8(lanes.Sub8(_hex_all(64), x & _hex_all(0xDF)), _hex_all(10))
+        ret lanes.Min8(digits, letters)
+    end
+
+    inline func _hex_pairs(v: u128): u128:
+        ret (lanes.Shl16(v, 4) | lanes.Shr16(v, 8)) & lanes.Join(0x00FF00FF00FF00FF as u64, 0x00FF00FF00FF00FF as u64)
+    end
+
+    func _hex_decode_blocks(out: void*, text: void*, n: int): int:
+        mut i := 0
+        until i + 16 <= n:
+            high := _hex_values(lanes.Load(text, (i as i64) * 2))
+            low := _hex_values(lanes.Load(text, (i as i64) * 2 + 16))
+            if lanes.Mask8(lanes.Gt8(high | low, _hex_all(15)) | high | low) != 0: break end
+            lanes.Store(out, i as i64, lanes.Narrow16(_hex_pairs(high), _hex_pairs(low)))
+            i += 16
+        end
+        ret i
+    end
 end
 
 inline func _hex_digit(v: int): u8: ret (v < 10 ? 48 + v : 87 + v) as u8 end
@@ -85,7 +132,11 @@ pub func HexEncodeBytes(data: void*, n: int): str:
     d := mem.Allocate((size * 2 + 1) as u64)
     from := data as u8*
     into := d as u8*
-    mut i := _hex_encode_words(d, data, size)
+    mut i := 0
+    if SALAM_ARCH_X64:
+        if lanes.Lowered(): i = _hex_encode_blocks(d, data, size) end
+    end
+    i = _hex_encode_words(d, data, i, size)
     until i < size:
         v := from[i] as int
         into[i * 2] = _hex_digit(v >> 4)
@@ -101,7 +152,11 @@ end
 pub func HexDecodeBytes(text: void*, pairs: int, out: void*): int:
     from := text as u8*
     into := out as u8*
-    mut i := _hex_decode_words(out, text, pairs)
+    mut i := 0
+    if SALAM_ARCH_X64:
+        if lanes.Lowered(): i = _hex_decode_blocks(out, text, pairs) end
+    end
+    i = _hex_decode_words(out, text, i, pairs)
     until i < pairs:
         hi := _hexval(from[i * 2] as int)
         lo := _hexval(from[i * 2 + 1] as int)

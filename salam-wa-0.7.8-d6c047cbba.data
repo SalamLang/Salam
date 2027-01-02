@@ -93627,6 +93627,9 @@ const _F10 := [
 ]
 const POW5_MIN := -342
 const POW5_MAX := 324
+const TIE_MIN := -4
+const TIE_MAX := 23
+const ABS_MASK := 0x7FFFFFFFFFFFFFFF
 const LOW32 := 0xFFFFFFFF
 const FRAC_MASK := 0xFFFFFFFFFFFFF
 const HIDDEN_BIT := 0x10000000000000
@@ -93668,24 +93671,18 @@ vbr := _round_odd(ghi, glo, cbr << h)
 lower := even ? vbl : vbl + (1 as u64)
 upper := even ? vbr : vbr - (1 as u64)
 s := vb >> (2 as u64)
-if s >= (10 as u64):
 sp := s / (10 as u64)
-up_in := lower <= (sp * (40 as u64))
-wp_in := ((sp * (40 as u64)) + (40 as u64)) <= upper
-if up_in != wp_in:
-k10 = k + 1
-ret wp_in ? sp + (1 as u64) : sp
-end
-end
-k10 = k
-u_in := lower <= (s << (2 as u64))
-w_in := ((s << (2 as u64)) + (4 as u64)) <= upper
-if u_in != w_in:
-ret w_in ? s + (1 as u64) : s
-end
-mid := (s << (2 as u64)) + (2 as u64)
-up := vb > mid or (vb == mid and (s & (1 as u64)) != (0 as u64))
-ret up ? s + (1 as u64) : s
+tens := sp * (40 as u64)
+tens_low := lower <= tens ? 1 as u64 : 0 as u64
+tens_high := tens + (40 as u64) <= upper ? 1 as u64 : 0 as u64
+shorter := (tens_low ^ tens_high) & (s >= (10 as u64) ? 1 as u64 : 0 as u64)
+ones := s << (2 as u64)
+ones_low := lower <= ones ? 1 as u64 : 0 as u64
+ones_high := ones + (4 as u64) <= upper ? 1 as u64 : 0 as u64
+nearest := vb + (s & (1 as u64)) > ones + (2 as u64) ? 1 as u64 : 0 as u64
+step := ones_low != ones_high ? ones_high : nearest
+k10 = k + (shorter as int)
+ret shorter != (0 as u64) ? sp + tens_high : s + step
 end
 pure func _count_digits(v: u64): int:
 mut n := 0
@@ -93736,7 +93733,7 @@ mut low_k := 0
 small := _shortest(frac, -1074, false, low_k)
 ret _render(p, neg, small, low_k, 15)
 end
-short := _short_decimal(neg ? -v : v, neg, p)
+short := _short_decimal(_bits_f64(bits & (ABS_MASK as u64)), neg, p)
 if short > 0:
 ret short
 end
@@ -93788,31 +93785,19 @@ ret false
 end
 clz := _lead_zeros(man)
 w := man << (clz as u64)
-mut ex := (((217706 * exp10) >> 16) + 1087) - clz
 ghi := _pow5_hi(exp10)
-mut xhi := _mulhi(w, ghi)
-mut xlo := w * ghi
-if (xhi & (0x1FF as u64)) == (0x1FF as u64) and (xlo + w) < w:
-glo := _pow5_lo(exp10)
-yhi := _mulhi(w, glo)
-ylo := w * glo
-lo := xlo + yhi
-mut hi := xhi
-if lo < xlo:
-hi++
+mut hi := _mulhi(w, ghi)
+mut lo := w * ghi
+if (hi & (0x1FF as u64)) == (0x1FF as u64):
+up := exp10 < 0 and exp10 >= -27 ? 1 as u64 : 0 as u64
+more := _mulhi(w, _pow5_lo(exp10) + up)
+lo += more
+if lo < more: hi++ end
 end
-if (hi & (0x1FF as u64)) == (0x1FF as u64) and (lo + (1 as u64)) == (0 as u64) and (ylo + w) < w:
-ret false
-end
-xhi = hi
-xlo = lo
-end
-msb := (xhi >> (63 as u64)) as int
-mut m := xhi >> ((msb + 9) as u64)
-ex -= 1 - msb
-if xlo == (0 as u64) and (xhi & (0x1FF as u64)) == (0 as u64) and (m & (3 as u64)) == (1 as u64):
-ret false
-end
+msb := (hi >> (63 as u64)) as int
+shift := (msb + 9) as u64
+mut m := hi >> shift
+mut ex := ((((217706 * exp10) >> 16) + 1086) - clz) + msb
 if ex < 1:
 if ex < -52:
 ret false
@@ -93822,6 +93807,9 @@ m += m & (1 as u64)
 m >>= (1 as u64)
 out = m
 ret m != (0 as u64)
+end
+if lo <= (1 as u64) and (m & (3 as u64)) == (1 as u64) and exp10 >= TIE_MIN and exp10 <= TIE_MAX and (m << shift) == hi:
+m--
 end
 m += m & (1 as u64)
 m >>= (1 as u64)
@@ -94588,7 +94576,6 @@ if (SALAM_ARCH_X64 or SALAM_ARCH_ARM64) and not defined(SALAM_JS) and not SALAM_
 SALAM_MEMCHECK
 ):
 const NUL8 := 0x3000000000000000
-const MAN_ROOM := 1800000000000000000
 inline func _in_page(at: u64): bool:
 ret (at & (4095 as u64)) <= (4088 as u64)
 end
@@ -94642,86 +94629,106 @@ k += 8 as u64
 end
 ret 0
 end
+inline pure func _sign_bit(neg: bool): u64: ret (neg ? 1 as u64 : 0 as u64) << (63 as u64) end
+func _take_digits(p: u64, k &: u64, man &: u64): bool:
+head := man
+from := k
+until k - from < (24 as u64) and _in_page(p + k):
+x := _get8(p + k)
+others := _other_marks(x)
+if others != (0 as u64):
+n := _low_bytes(others)
+man = (man * TENS[n as int]) + _join_first(x, n)
+k += n
+ret k - from < (20 as u64) and head < TENS[((19 as u64) - (k - from)) as int]
+end
+man = (man * (100000000 as u64)) + _join8(x)
+k += 8 as u64
+end
+ret false
+end
+func _scan_exponent(p: u64, k &: u64, exp &: int): bool:
+sign := _get_digit(p + k) + (48 as u32)
+if sign == (45 as u32) or sign == (43 as u32): k++ end
+mut e := 0
+mut d := _get_digit(p + k)
+if d > (9 as u32): ret false end
+until d < (10 as u32) and e < 1000:
+e = (e * 10) + (d as int)
+k++
+d = _get_digit(p + k)
+end
+exp += sign == (45 as u32) ? -e : e
+ret true
+end
+func _scan_rest(p: u64, from: u64, head: u64, places: int, neg: bool, v &: f64): bool:
+mut k := from
+mut man := head
+if not _take_digits(p, k, man): ret false end
+mut exp := ((from as int) - (k as int)) - places
+mut c := _get_digit(p + k) + (48 as u32)
+if c == (101 as u32) or c == (69 as u32):
+k++
+if not _scan_exponent(p, k, exp): ret false end
+c = _get_digit(p + k) + (48 as u32)
+end
+if c != (0 as u32): ret false end
+mut bits := 0 as u64
+if man == (0 as u64) or not _eisel_lemire(man, exp, bits): ret false end
+v = _bits_f64(bits | _sign_bit(neg))
+ret true
+end
+func _scan_long(p: u64, neg: bool, v &: f64): bool:
+mut k := 0 as u64
+mut man := 0 as u64
+if not _take_digits(p, k, man): ret false end
+if _get_digit(p + k) + (48 as u32) == (46 as u32): ret _scan_rest(p, k + (1 as u64), man, 0, neg, v) end
+ret _scan_rest(p, k, man, 0, neg, v)
+end
 func _scan_plain(sp: i8*, v &: f64): bool:
 neg := sp[0] as int == 45
 p := (sp as u64) + (neg ? 1 as u64 : 0 as u64)
-if not _in_page(p):
-ret false
-end
+if not _in_page(p): ret false end
 x := _get8(p)
-n := _digits_in(x)
-if n == (0 as u64) or n == (8 as u64):
-ret false
-end
-mut man := 0 as u64
-mut c := n
+others := _other_marks(x)
+if others == (0 as u64): ret _scan_long(p, neg, v) end
+n := _low_bytes(others)
+if n == (0 as u64): ret false end
 end_c := _byte_of(x, n)
+mut man := 0 as u64
+mut places := 0
 if end_c == (30 as u64):
 unit := (1 as u64) << (n * (8 as u64))
 low := x & (unit - (1 as u64))
-mut d := low | ((x >> (8 as u64)) & ((0 as u64) - unit))
-c = _digits_in(d | (NUL8 as u64))
+d := low | ((x >> (8 as u64)) & ((0 as u64) - unit))
+mut c := _digits_in(d | (NUL8 as u64))
+mut ending := _byte_of(d, c)
 if c < (7 as u64):
-if c == n or _byte_of(d, c) != (48 as u64):
-ret false
-end
 man = _join_first(d, c)
 else:
-if not _in_page(p + (8 as u64)):
-ret false
-end
+if not _in_page(p + (8 as u64)): ret false end
 y := _get8(p + (8 as u64))
-next := y & (255 as u64)
-if next < (10 as u64):
-man = _join8((d & (0xFFFFFFFFFFFFFF as u64)) | (next << (56 as u64)))
-d = y >> (8 as u64)
-c = _digits_in(d | (NUL8 as u64))
-man = (man * TENS[c as int]) + _join_first(d, c)
-if c < (7 as u64):
-if _byte_of(d, c) != (48 as u64):
-ret false
-end
-c += 8 as u64
+ending = y & (255 as u64)
+if ending < (10 as u64):
+rest := (y >> (8 as u64)) | (NUL8 as u64)
+more := _digits_in(rest)
+man = _join8((d & (0xFFFFFFFFFFFFFF as u64)) | (ending << (56 as u64)))
+man = (man * TENS[more as int]) + _join_first(rest, more)
+c += more + (1 as u64)
+ending = more < (7 as u64) ? _byte_of(rest, more) : (1 as u64)
 else:
-c = 15 as u64
-mut e := _get_digit(p + (16 as u64))
-until e < (10 as u32):
-if man >= (MAN_ROOM as u64):
-ret false
+man = _join_first(d, c)
 end
-man = (man * (10 as u64)) + (e as u64)
-c++
-e = _get_digit(p + c + (1 as u64))
 end
-if (e + (48 as u32)) != (0 as u32):
-ret false
-end
+places = (c - n) as int
+if ending != (48 as u64):
+ret _scan_rest(p, c + (1 as u64), man, places, neg, v)
 end
 else:
-if n == (7 as u64) or next != (48 as u64):
-ret false
-end
-man = _join_first(d, 7 as u64)
-end
-end
-else:
-if end_c != (48 as u64):
-ret false
-end
 man = _join_first(x, n)
+if end_c != (48 as u64): ret _scan_rest(p, n, man, 0, neg, v) end
 end
-places := (c - n) as int
-mut r := 0.0
-if man <= (HIDDEN_BIT as u64) << (1 as u64) and places <= 22:
-r = ((man as i64) as f64) / _F10[places]
-else:
-mut bits := 0 as u64
-if not _eisel_lemire(man, -places, bits):
-ret false
-end
-r = _bits_f64(bits)
-end
-v = neg ? -r : r
+v = _bits_f64(_f64_bits(((man as i64) as f64) / _F10[places]) | _sign_bit(neg))
 ret true
 end
 else:
@@ -94749,7 +94756,9 @@ const SHORT_MAX := 100000000000000
 const ONES8 := 0x0101010101010101
 const TENS := [
 1 as u64, 10 as u64, 100 as u64, 1000 as u64, 10000 as u64, 100000 as u64, 1000000 as u64, 10000000 as u64,
-100000000 as u64
+100000000 as u64, 1000000000 as u64, 10000000000 as u64, 100000000000 as u64, 1000000000000 as u64,
+10000000000000 as u64, 100000000000000 as u64, 1000000000000000 as u64, 10000000000000000 as u64,
+100000000000000000 as u64, 1000000000000000000 as u64, 10000000000000000000 as u64
 ]
 pure func _mulhi(a: u64, b: u64): u64:
 ret (((a as u128) * (b as u128)) >> 64) as u64
@@ -94875,13 +94884,16 @@ k += (n > 1 ? n + 1 : 1) as u64
 p[k] = 101 as u8
 p[k + (1 as u64)] = (x < 0 ? 45 : 43) as u8
 k += 2 as u64
-ax := x < 0 ? -x : x
-if ax >= 100:
-p[k] = (48 + (ax / 100)) as u8
+mut ax := (x < 0 ? -x : x) as u32
+if ax >= (100 as u32):
+hundreds := ax / (100 as u32)
+p[k] = (hundreds + (48 as u32)) as u8
+ax -= hundreds * (100 as u32)
 k++
 end
-p[k] = (48 + ((ax / 10) % 10)) as u8
-p[k + (1 as u64)] = (48 + (ax % 10)) as u8
+tens := ax / (10 as u32)
+p[k] = (tens + (48 as u32)) as u8
+p[k + (1 as u64)] = ((ax - (tens * (10 as u32))) + (48 as u32)) as u8
 p[k + (2 as u64)] = 0 as u8
 ret (k as int) + 2
 end
@@ -94894,7 +94906,7 @@ n = 16
 d *= 10 as u64
 else:
 n = _count_digits(d)
-d *= n < 9 ? TENS[9 - n] * TENS[8] : TENS[17 - n]
+d *= TENS[17 - n]
 end
 end
 x := (n - 1) + k
@@ -393299,7 +393311,7 @@ std/conv/numfmt/numfmt.salam0
 1
 117
 std/mem/mem.salam2
-2513
+2813
 numfmt_BN_CAP28
 const numfmt_BN_CAP = 264; 
 15
@@ -393359,6 +393371,15 @@ const numfmt_POW5_MIN = (-342);
 15
 numfmt_POW5_MAX30
 const numfmt_POW5_MAX = 324; 
+14
+numfmt_TIE_MIN30
+const numfmt_TIE_MIN = (-4); 
+14
+numfmt_TIE_MAX28
+const numfmt_TIE_MAX = 23; 
+15
+numfmt_ABS_MASK47
+const numfmt_ABS_MASK = 9223372036854775807n; 
 12
 numfmt_LOW3235
 const numfmt_LOW32 = 4294967295n; 
@@ -393504,22 +393525,22 @@ numfmt__pow5_lo121
 function numfmt__pow5_lo(e) { return numfmt__POW5[__sal_o32(__sal_o32(__sal_o32(e - numfmt_POW5_MIN, 1) * 2, 2) + 1)]; } 17
 numfmt__round_odd281
 function numfmt__round_odd(ghi, glo, cp) { let xhi = numfmt__mulhi(glo, cp); let ylo = BigInt.asUintN(64, ghi * cp); let y0 = BigInt.asUintN(64, ylo + xhi); let y1 = numfmt__mulhi(ghi, cp); if ((y0 < ylo)) { y1 = BigInt.asUintN(64, y1 + 1n); } return (y0 > 1n) ? (y1 | 1n) : y1; } 16
-numfmt__shortest1854
-function numfmt__shortest(c, q, closer, k10) { let even = ((c & 1n) === 0n); let cb = BigInt.asUintN(64, c << __sal_wsh(2, 6)); let cbl = BigInt.asUintN(64, cb - (closer ? 1n : 2n)); let cbr = BigInt.asUintN(64, cb + 2n); let k = closer ? ((__sal_o32(__sal_o32(q * 1262611, 2) - 524031, 1) >> 22) | 0) : ((__sal_o32(q * 1262611, 2) >> 22) | 0); let e = __sal_o32(-k, 3); let h = BigInt.asUintN(64, BigInt(__sal_o32(__sal_o32(q + ((__sal_o32(e * 1741647, 2) >> 19) | 0)) + 1))); let glo = numfmt__pow5_lo(e); let ghi = numfmt__pow5_hi(e); if (e < 0 || e > 55) { glo = BigInt.asUintN(64, glo + 1n); if ((glo === 0n)) { ghi = BigInt.asUintN(64, ghi + 1n); } } let vbl = numfmt__round_odd(ghi, glo, BigInt.asUintN(64, cbl << __sal_wsh(Number(BigInt.asIntN(32, h)), 6))); let vb = numfmt__round_odd(ghi, glo, BigInt.asUintN(64, cb << __sal_wsh(Number(BigInt.asIntN(32, h)), 6))); let vbr = numfmt__round_odd(ghi, glo, BigInt.asUintN(64, cbr << __sal_wsh(Number(BigInt.asIntN(32, h)), 6))); let lower = even ? vbl : BigInt.asUintN(64, vbl + 1n); let upper = even ? vbr : BigInt.asUintN(64, vbr - 1n); let s = (vb >> __sal_wsh(2, 6)); if ((s >= 10n)) { let sp = BigInt.asUintN(64, s / 10n); let up_in = (lower <= BigInt.asUintN(64, sp * 40n)); let wp_in = (BigInt.asUintN(64, BigInt.asUintN(64, sp * 40n) + 40n) <= upper); if (up_in !== wp_in) { k10[0] = __sal_o32(k + 1); return wp_in ? BigInt.asUintN(64, sp + 1n) : sp; } } k10[0] = k; let u_in = (lower <= BigInt.asUintN(64, s << __sal_wsh(2, 6))); let w_in = (BigInt.asUintN(64, BigInt.asUintN(64, s << __sal_wsh(2, 6)) + 4n) <= upper); if (u_in !== w_in) { return w_in ? BigInt.asUintN(64, s + 1n) : s; } let mid = BigInt.asUintN(64, BigInt.asUintN(64, s << __sal_wsh(2, 6)) + 2n); let up = (vb > mid) || (__sal_av(vb) === __sal_av(mid)) && ((s & 1n) !== 0n); return up ? BigInt.asUintN(64, s + 1n) : s; } 20
+numfmt__shortest1873
+function numfmt__shortest(c, q, closer, k10) { let even = ((c & 1n) === 0n); let cb = BigInt.asUintN(64, c << __sal_wsh(2, 6)); let cbl = BigInt.asUintN(64, cb - (closer ? 1n : 2n)); let cbr = BigInt.asUintN(64, cb + 2n); let k = closer ? ((__sal_o32(__sal_o32(q * 1262611, 2) - 524031, 1) >> 22) | 0) : ((__sal_o32(q * 1262611, 2) >> 22) | 0); let e = __sal_o32(-k, 3); let h = BigInt.asUintN(64, BigInt(__sal_o32(__sal_o32(q + ((__sal_o32(e * 1741647, 2) >> 19) | 0)) + 1))); let glo = numfmt__pow5_lo(e); let ghi = numfmt__pow5_hi(e); if (e < 0 || e > 55) { glo = BigInt.asUintN(64, glo + 1n); if ((glo === 0n)) { ghi = BigInt.asUintN(64, ghi + 1n); } } let vbl = numfmt__round_odd(ghi, glo, BigInt.asUintN(64, cbl << __sal_wsh(Number(BigInt.asIntN(32, h)), 6))); let vb = numfmt__round_odd(ghi, glo, BigInt.asUintN(64, cb << __sal_wsh(Number(BigInt.asIntN(32, h)), 6))); let vbr = numfmt__round_odd(ghi, glo, BigInt.asUintN(64, cbr << __sal_wsh(Number(BigInt.asIntN(32, h)), 6))); let lower = even ? vbl : BigInt.asUintN(64, vbl + 1n); let upper = even ? vbr : BigInt.asUintN(64, vbr - 1n); let s = (vb >> __sal_wsh(2, 6)); let sp = BigInt.asUintN(64, s / 10n); let tens = BigInt.asUintN(64, sp * 40n); let tens_low = (lower <= tens) ? 1n : 0n; let tens_high = (BigInt.asUintN(64, tens + 40n) <= upper) ? 1n : 0n; let shorter = ((tens_low ^ tens_high) & ((s >= 10n) ? 1n : 0n)); let ones = BigInt.asUintN(64, s << __sal_wsh(2, 6)); let ones_low = (lower <= ones) ? 1n : 0n; let ones_high = (BigInt.asUintN(64, ones + 4n) <= upper) ? 1n : 0n; let nearest = (BigInt.asUintN(64, vb + (s & 1n)) > BigInt.asUintN(64, ones + 2n)) ? 1n : 0n; let step = (__sal_av(ones_low) !== __sal_av(ones_high)) ? ones_high : nearest; k10[0] = __sal_o32(k + Number(BigInt.asIntN(32, shorter))); return (shorter !== 0n) ? BigInt.asUintN(64, sp + tens_high) : BigInt.asUintN(64, s + step); } 20
 numfmt__count_digits487
 function numfmt__count_digits(v) { let n = 0; let t = v; if ((t >= 10000000000000000n)) { t = BigInt.asUintN(64, t / 10000000000000000n); n = 16; } if ((t >= 100000000n)) { t = BigInt.asUintN(64, t / 100000000n); n = __sal_o32(n + 8); } if ((t >= 10000n)) { t = BigInt.asUintN(64, t / 10000n); n = __sal_o32(n + 4); } let r = Number(BigInt.asUintN(32, t)); if (r >= 100) { return r >= 1000 ? __sal_o32(n + 4) : __sal_o32(n + 3); } return r >= 10 ? __sal_o32(n + 2) : __sal_o32(n + 1); } 16
 numfmt__f64_bits107
 function numfmt__f64_bits(v) { let cell = [v]; cell[0] = v; let p = __sal_parr(cell, 8, 8); return p[0]; } 16
 numfmt__bits_f64107
 function numfmt__bits_f64(b) { let cell = [b]; cell[0] = b; let p = __sal_parr(cell, 8, 6); return p[0]; } 18
-numfmt__fast_fmt64997
-function numfmt__fast_fmt64(v, p) { let bits = numfmt__f64_bits(v); let neg = ((bits >> __sal_wsh(63, 6)) !== 0n); let be = Number(BigInt.asIntN(32, ((bits >> __sal_wsh(52, 6)) & 2047n))); let frac = (bits & 4503599627370495n); if (be === 0 || be === 2047) { if (be !== 0) { return (-1); } if ((frac === 0n)) { return numfmt__put_zero(p, neg); } let low_k = 0; let small = (() => { const __ref = [low_k]; const __r = numfmt__shortest(frac, (-1074), false, __ref); low_k = __ref[0]; return __r; })(); return numfmt__render(p, neg, small, low_k, 15); } let short = numfmt__short_decimal(neg ? -v : v, neg, p); if (short > 0) { return short; } let k = 0; let closer = (frac === 0n) && be > 1; let d = (() => { const __a = (frac | 4503599627370496n); const __a2 = __sal_o32(be - 1075, 1); const __ref2 = [k]; const __r2 = numfmt__shortest(__a, __a2, closer, __ref2); k = __ref2[0]; return __r2; })(); if (closer && (d >= 1000000000000000n)) { return (-1); } return numfmt__render(p, neg, d, k, 15); } 18
+numfmt__fast_fmt641032
+function numfmt__fast_fmt64(v, p) { let bits = numfmt__f64_bits(v); let neg = ((bits >> __sal_wsh(63, 6)) !== 0n); let be = Number(BigInt.asIntN(32, ((bits >> __sal_wsh(52, 6)) & 2047n))); let frac = (bits & 4503599627370495n); if (be === 0 || be === 2047) { if (be !== 0) { return (-1); } if ((frac === 0n)) { return numfmt__put_zero(p, neg); } let low_k = 0; let small = (() => { const __ref = [low_k]; const __r = numfmt__shortest(frac, (-1074), false, __ref); low_k = __ref[0]; return __r; })(); return numfmt__render(p, neg, small, low_k, 15); } let short = numfmt__short_decimal(numfmt__bits_f64((bits & 9223372036854775807n)), neg, p); if (short > 0) { return short; } let k = 0; let closer = (frac === 0n) && be > 1; let d = (() => { const __a = (frac | 4503599627370496n); const __a2 = __sal_o32(be - 1075, 1); const __ref2 = [k]; const __r2 = numfmt__shortest(__a, __a2, closer, __ref2); k = __ref2[0]; return __r2; })(); if (closer && (d >= 1000000000000000n)) { return (-1); } return numfmt__render(p, neg, d, k, 15); } 18
 numfmt__fast_fmt321110
 function numfmt__fast_fmt32(v, p) { let wide = numfmt__f64_bits(Number(v)); let neg = ((wide >> __sal_wsh(63, 6)) !== 0n); if ((BigInt.asUintN(64, wide << __sal_wsh(1, 6)) === 0n)) { return numfmt__put_zero(p, neg); } let be = __sal_o32(Number(BigInt.asIntN(32, ((wide >> __sal_wsh(52, 6)) & 2047n))) - 896, 1); if (be >= 255) { return (-1); } let k = 0; if (be <= 0) { let full = ((wide & 4503599627370495n) | 4503599627370496n); let small = (() => { const __a = (full >> __sal_wsh(Number(BigInt.asIntN(32, BigInt.asUintN(64, BigInt(__sal_o32(30 - be, 1))))), 6)); const __ref = [k]; const __r = numfmt__shortest(__a, (-149), false, __ref); k = __ref[0]; return __r; })(); return numfmt__render(p, neg, small, k, 15); } let frac = ((wide & 4503599627370495n) >> __sal_wsh(29, 6)); let closer = (frac === 0n) && be > 1; let d = (() => { const __a2 = (frac | 8388608n); const __a3 = __sal_o32(be - 150, 1); const __ref2 = [k]; const __r2 = numfmt__shortest(__a2, __a3, closer, __ref2); k = __ref2[0]; return __r2; })(); if (closer && (d >= 1000000n)) { return (-1); } return numfmt__render(p, neg, d, k, 15); } 16
 numfmt__put_zero146
 function numfmt__put_zero(p, neg) { let at = 0; if (neg) { p[0] = 45; at = 1; } p[at] = 48; p[__sal_o32(at + 1)] = 0; return __sal_o32(at + 1); } 20
-numfmt__eisel_lemire1755
-function numfmt__eisel_lemire(man, exp10, out) { if (exp10 < numfmt_POW5_MIN || exp10 > numfmt_POW5_MAX) { return false; } let clz = numfmt__lead_zeros(man); let w = BigInt.asUintN(64, man << __sal_wsh(Number(BigInt.asIntN(32, BigInt.asUintN(64, BigInt(clz)))), 6)); let ex = __sal_o32(__sal_o32(((__sal_o32(217706 * exp10, 2) >> 16) | 0) + 1087) - clz, 1); let ghi = numfmt__pow5_hi(exp10); let xhi = numfmt__mulhi(w, ghi); let xlo = BigInt.asUintN(64, w * ghi); if (((xhi & 511n) === 511n) && (BigInt.asUintN(64, xlo + w) < w)) { let glo = numfmt__pow5_lo(exp10); let yhi = numfmt__mulhi(w, glo); let ylo = BigInt.asUintN(64, w * glo); let lo = BigInt.asUintN(64, xlo + yhi); let hi = xhi; if ((lo < xlo)) { hi = BigInt.asUintN(64, hi + 1n); } if (((hi & 511n) === 511n) && (BigInt.asUintN(64, lo + 1n) === 0n) && (BigInt.asUintN(64, ylo + w) < w)) { return false; } xhi = hi; xlo = lo; } let msb = Number(BigInt.asIntN(32, (xhi >> __sal_wsh(63, 6)))); let m = (xhi >> __sal_wsh(Number(BigInt.asIntN(32, BigInt.asUintN(64, BigInt(__sal_o32(msb + 9))))), 6)); ex = __sal_o32(ex - __sal_o32(1 - msb, 1), 1); if ((xlo === 0n) && ((xhi & 511n) === 0n) && ((m & 3n) === 1n)) { return false; } if (ex < 1) { if (ex < (-52)) { return false; } m = (m >> __sal_wsh(Number(BigInt.asIntN(32, BigInt.asUintN(64, BigInt(__sal_o32(1 - ex, 1))))), 6)); m = BigInt.asUintN(64, m + (m & 1n)); m = (m >> __sal_wsh(1, 6)); out[0] = m; return (m !== 0n); } m = BigInt.asUintN(64, m + (m & 1n)); m = (m >> __sal_wsh(1, 6)); if (((m >> __sal_wsh(53, 6)) > 0n)) { m = (m >> __sal_wsh(1, 6)); ex = __sal_o32(ex + 1); } if (ex >= 2047) { return false; } out[0] = (BigInt.asUintN(64, BigInt.asUintN(64, BigInt(ex)) << __sal_wsh(52, 6)) | (m & 4503599627370495n)); return true; } 18
+numfmt__eisel_lemire1711
+function numfmt__eisel_lemire(man, exp10, out) { if (exp10 < numfmt_POW5_MIN || exp10 > numfmt_POW5_MAX) { return false; } let clz = numfmt__lead_zeros(man); let w = BigInt.asUintN(64, man << __sal_wsh(Number(BigInt.asIntN(32, BigInt.asUintN(64, BigInt(clz)))), 6)); let ghi = numfmt__pow5_hi(exp10); let hi = numfmt__mulhi(w, ghi); let lo = BigInt.asUintN(64, w * ghi); if (((hi & 511n) === 511n)) { let up = exp10 < 0 && exp10 >= (-27) ? 1n : 0n; let more = numfmt__mulhi(w, BigInt.asUintN(64, numfmt__pow5_lo(exp10) + up)); lo = BigInt.asUintN(64, lo + more); if ((lo < more)) { hi = BigInt.asUintN(64, hi + 1n); } } let msb = Number(BigInt.asIntN(32, (hi >> __sal_wsh(63, 6)))); let shift = BigInt.asUintN(64, BigInt(__sal_o32(msb + 9))); let m = (hi >> __sal_wsh(Number(BigInt.asIntN(32, shift)), 6)); let ex = __sal_o32(__sal_o32(__sal_o32(((__sal_o32(217706 * exp10, 2) >> 16) | 0) + 1086) - clz, 1) + msb); if (ex < 1) { if (ex < (-52)) { return false; } m = (m >> __sal_wsh(Number(BigInt.asIntN(32, BigInt.asUintN(64, BigInt(__sal_o32(1 - ex, 1))))), 6)); m = BigInt.asUintN(64, m + (m & 1n)); m = (m >> __sal_wsh(1, 6)); out[0] = m; return (m !== 0n); } if ((lo <= 1n) && ((m & 3n) === 1n) && exp10 >= numfmt_TIE_MIN && exp10 <= numfmt_TIE_MAX && (__sal_av(BigInt.asUintN(64, m << __sal_wsh(Number(BigInt.asIntN(32, shift)), 6))) === __sal_av(hi))) { m = BigInt.asUintN(64, m - 1n); } m = BigInt.asUintN(64, m + (m & 1n)); m = (m >> __sal_wsh(1, 6)); if (((m >> __sal_wsh(53, 6)) > 0n)) { m = (m >> __sal_wsh(1, 6)); ex = __sal_o32(ex + 1); } if (ex >= 2047) { return false; } out[0] = (BigInt.asUintN(64, BigInt.asUintN(64, BigInt(ex)) << __sal_wsh(52, 6)) | (m & 4503599627370495n)); return true; } 18
 numfmt__fast_parse3750
 function numfmt__fast_parse(sp, used, out) { let i = 0; let c = numfmt__byte(sp, i); while (c === 32 || c >= 9 && c <= 13) { i = __sal_o32(i + 1); c = numfmt__byte(sp, i); } let neg = false; if (c === 43 || c === 45) { neg = c === 45; i = __sal_o32(i + 1); c = numfmt__byte(sp, i); } let man = 0n; let node = 0; let dexp = 0; let any = false; let point = false; let trunc_ = false; let k = BigInt.asUintN(64, BigInt(i)); let d = ((((((sp[Number(k)]) & 255)) >>> 0) - 48) >>> 0); while (d === 0) { any = true; k = BigInt.asUintN(64, k + 1n); d = ((((((sp[Number(k)]) & 255)) >>> 0) - 48) >>> 0); } let from = k; let stop = BigInt.asUintN(64, k + 19n); while (d < 10 && (k < stop)) { man = BigInt.asUintN(64, BigInt.asUintN(64, man * 10n) + BigInt(d)); k = BigInt.asUintN(64, k + 1n); d = ((((((sp[Number(k)]) & 255)) >>> 0) - 48) >>> 0); } let count = BigInt.asUintN(64, k - from); if ((count > 0n)) { any = true; } if (((sp[Number(k)]) & 255) === 46) { point = true; k = BigInt.asUintN(64, k + 1n); from = k; d = ((((((sp[Number(k)]) & 255)) >>> 0) - 48) >>> 0); while (d === 0 && (count === 0n)) { k = BigInt.asUintN(64, k + 1n); d = ((((((sp[Number(k)]) & 255)) >>> 0) - 48) >>> 0); } let zeros = k; stop = BigInt.asUintN(64, k + BigInt.asUintN(64, 19n - count)); while (d < 10 && (k < stop)) { man = BigInt.asUintN(64, BigInt.asUintN(64, man * 10n) + BigInt(d)); k = BigInt.asUintN(64, k + 1n); d = ((((((sp[Number(k)]) & 255)) >>> 0) - 48) >>> 0); } count = BigInt.asUintN(64, count + BigInt.asUintN(64, k - zeros)); dexp = __sal_o32(Number(BigInt.asIntN(32, from)) - Number(BigInt.asIntN(32, k)), 1); if ((k > from)) { any = true; } } i = Number(BigInt.asIntN(32, k)); node = Number(BigInt.asIntN(32, count)); c = numfmt__byte(sp, i); while (numfmt__is_digit(c) || c === 46 && !point || c === 95 && any && numfmt__is_digit(numfmt__byte(sp, __sal_o32(i + 1))) && numfmt__is_digit(numfmt__byte(sp, __sal_o32(i - 1, 1)))) { if (c === 46) { point = true; } else if (c !== 95) {
 any = true; let v = __sal_o32(c - 48, 1); if (node < 19) { if (node > 0 || v !== 0) { man = BigInt.asUintN(64, BigInt.asUintN(64, man * 10n) + BigInt.asUintN(64, BigInt(v))); node = __sal_o32(node + 1); } if (point) { dexp = __sal_o32(dexp - 1, 1); } } else { if (v !== 0) { trunc_ = true; } if (!point) { dexp = __sal_o32(dexp + 1); } } } i = __sal_o32(i + 1); c = numfmt__byte(sp, i); } if (!any) { return false; } if (c === 101 || c === 69) { let j = __sal_o32(i + 1); let esign = 1; let ec = numfmt__byte(sp, j); if (ec === 43 || ec === 45) { if (ec === 45) { esign = (-1); } j = __sal_o32(j + 1); } if (numfmt__is_digit(numfmt__byte(sp, j))) { let ev = 0; while (numfmt__is_digit(numfmt__byte(sp, j)) || numfmt__byte(sp, j) === 95 && numfmt__is_digit(numfmt__byte(sp, __sal_o32(j + 1)))) { if (numfmt__byte(sp, j) !== 95 && ev < 100000) { ev = __sal_o32(__sal_o32(ev * 10, 2) + __sal_o32(numfmt__byte(sp, j) - 48, 1)); } j = __sal_o32(j + 1); } dexp = __sal_o32(dexp + __sal_o32(esign * ev, 2)); i = j; } } let bits = 0n; if (8 === 8 && !trunc_ && (man <= 9007199254740992n) && dexp >= (-22) && dexp <= 22) { let exact = Number(man); bits = numfmt__f64_bits(dexp < 0 ? exact / numfmt__F10[__sal_o32(-dexp, 3)] : exact * numfmt__F10[dexp]); } else if ((man !== 0n)) {

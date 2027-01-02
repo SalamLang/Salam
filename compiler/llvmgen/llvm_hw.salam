@@ -13,9 +13,6 @@ const HW_X86 := 1
 const HW_A64 := 2
 
 const HW_D_AUX := 1
-const HW_D_ENC := 4
-const HW_D_ENCLAST := 8
-const HW_D_CLMUL := 16
 const HW_D_AESE := 32
 const HW_D_AESMC := 64
 const HW_D_PMULL := 128
@@ -112,18 +109,10 @@ end
 
 func hw_aesenc(v &: Lv, arch: int, st: str, key: str, last: bool): str:
     if arch == HW_X86:
-        nm := last ? "llvm.x86.aesni.aesenclast" : "llvm.x86.aesni.aesenc"
-        hw_declare(
-            v,
-            last ? HW_D_ENCLAST : HW_D_ENC,
-            "declare <2 x i64> @" + nm + "(<2 x i64>, <2 x i64>) nounwind\n"
-        )
-        a1 := hw_vec(v, st)
-        k1 := hw_vec(v, key)
-        r := new_tmp(v)
-        irb.Call(
-            v.ib, r, "<2 x i64>", "@" + nm, irb.Args2("<2", "x i64> " + a1, "<2", "x i64> " + k1)
-        )
+        mut p := Vector {} as Vector<str>
+        p.Push(hw_vec(v, st))
+        p.Push(hw_vec(v, key))
+        r := lane_asm(v, LN_V2, last ? "aesenclast" : "aesenc", p)
         ret hw_unvec(v, r)
     end
     hw_declare(
@@ -155,21 +144,10 @@ end
 
 func hw_clmul(v &: Lv, arch: int, x: str, y: str, imm: int): str:
     if arch == HW_X86:
-        hw_declare(
-            v,
-            HW_D_CLMUL,
-            "declare <2 x i64> @llvm.x86.pclmulqdq(<2 x i64>, <2 x i64>, i8 immarg) nounwind\n"
-        )
-        a1 := hw_vec(v, x)
-        b1 := hw_vec(v, y)
-        r := new_tmp(v)
-        irb.Call(
-            v.ib,
-            r,
-            "<2 x i64>",
-            "@llvm.x86.pclmulqdq",
-            irb.Args3("<2", "x i64> " + a1, "<2", "x i64> " + b1, "i8", co.I64Toa(imm as i64))
-        )
+        mut p := Vector {} as Vector<str>
+        p.Push(hw_vec(v, x))
+        p.Push(hw_vec(v, y))
+        r := lane_asm(v, LN_V2, "pclmulqdq $$" + imm + ",", p)
         ret hw_unvec(v, r)
     end
     hw_declare(v, HW_D_PMULL, "declare <16 x i8> @llvm.aarch64.neon.pmull64(i64, i64) nounwind\n")
@@ -199,7 +177,7 @@ func hw_call(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, fname: str, out &: Llv)
     if (str.Equals(fname, "HwAesEnc") or str.Equals(fname, "HwAesEncLast")) and nn.list.Len() == 2:
         st := hw_arg128(v, s, a, nn.list.Get(0))
         key := hw_arg128(v, s, a, nn.list.Get(1))
-        v.hw_used = true
+        v.hw_used = arch == HW_A64
         out = make_llv(hw_aesenc(v, arch, st, key, str.Equals(fname, "HwAesEncLast")), "u128")
         ret true
     end
@@ -212,7 +190,7 @@ func hw_call(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, fname: str, out &: Llv)
         end
         x := hw_arg128(v, s, a, nn.list.Get(0))
         y := hw_arg128(v, s, a, nn.list.Get(1))
-        v.hw_used = true
+        v.hw_used = arch == HW_A64
         out = make_llv(hw_clmul(v, arch, x, y, im.value_int as int), "u128")
         ret true
     end
@@ -259,15 +237,8 @@ func hw_call(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, fname: str, out &: Llv)
     ret false
 end
 
-func hw_features_attr(v &: Lv): str:
-    arch := hw_arch(v)
-    if arch == HW_X86:
-        ret " \"target-features\"=\"+aes,+pclmul,+ssse3,+sse4.1\""
-    end
-    if arch == HW_A64:
-        ret " \"target-features\"=\"+aes,+neon\""
-    end
-    ret ""
+func hw_features_attr: str:
+    ret " \"target-features\"=\"+aes,+neon\""
 end
 
 func hw_calls_marked(v &: Lv, body: str): bool:

@@ -209,3 +209,12 @@ echo "== --entry and --linker-script on a hosted target"
 ./hostednative
 "$salam" llvm main.salam --entry=_start -o hosted.ll --no-color >build.log 2>&1 || echo "salam llvm failed"
 grep -v "^\[" build.log
+
+echo "== AES instructions in LLVM output for x86-64"
+"$salam" llvm "$root/tools/bench/aes_gcm_hw.salam" --target=x86_64-linux-gnu -o aes.ll --no-color >build.log 2>&1 || echo "salam llvm failed"
+grep -q 'asm "pclmulqdq' aes.ll && grep -q 'asm "aesenc ' aes.ll && echo "instructions used"
+if grep -q 'target-features' aes.ll; then
+    echo "a function may use them without a test"
+else
+    echo "no function has them switched on"
+fi

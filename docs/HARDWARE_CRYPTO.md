@@ -37,18 +37,21 @@ backend that does not know the functions. The LLVM backend (`--backend=llvm`,
 and every release build) recognises calls to them in `compiler/llvmgen/llvm_hw.salam`
 and emits the instruction instead:
 
-- x86-64: `llvm.x86.aesni.aesenc`, `llvm.x86.aesni.aesenclast`,
-  `llvm.x86.pclmulqdq`; `Features()` runs `cpuid` (leaf 1) and reports the
+- x86-64: `aesenc`, `aesenclast` and `pclmulqdq`, written as inline assembly;
+  `Features()` runs `cpuid` (leaf 1) and reports the
   hardware when AES, PCLMULQDQ, SSSE3 and SSE4.1 are all present.
 - AArch64: `llvm.aarch64.crypto.aese`/`aesmc` (with a zero key and an `eor`, to
   keep the x86 meaning of a round) and `llvm.aarch64.neon.pmull64`;
   `Features()` reads `AT_HWCAP` on Linux (`HWCAP_AES` and `HWCAP_PMULL`) and
   assumes the extensions on Apple silicon.
-- Any function that contains such a call, directly or through a function it
-  calls, gets `"target-features"="+aes,+pclmul,+ssse3,+sse4.1"` (or `+aes,+neon`
-  on AArch64). The rest of the program is compiled for the baseline CPU, so the
-  binary still starts on a machine without the extensions; only the guarded code
-  needs them.
+- On x86-64 no function gets a feature switched on. With the feature on, LLVM is
+  free to use the newer instructions anywhere in the function and in its callers,
+  also in front of the CPU test and on the path without the hardware.
+- On AArch64 any function that contains such a call, directly or through a
+  function it calls, gets `"target-features"="+aes,+neon"`. NEON is part of every
+  AArch64 CPU, and LLVM uses the AES instructions only for these calls.
+- `HwBswap` is several baseline instructions on x86-64, because it may be called
+  without a test. The AES-GCM kernel uses `lanes.Shuffle8` in its place.
 - `HwClmul` needs its third argument to be an integer literal, because the
   instruction takes it as an immediate.
 

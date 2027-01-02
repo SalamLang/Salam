@@ -1,0 +1,195 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package sort
+
+import mem
+
+const _PIECE := 65536
+const _FEW := 256
+const _SAMPLES := 64
+const _TALLY := 4096
+const _CROWD := 16
+
+struct _Digits<T>:
+    pub func Sort(_a: T*?, _n: int): bool: ret false end
+    pub func Sort(a: int*, n: int): bool: ret _by_digits(a, n) end
+    pub func Sort(a: u32*, n: int): bool: ret _by_digits(a, n) end
+    pub func Sort(a: i64*, n: int): bool: ret _by_digits(a, n) end
+    pub func Sort(a: u64*, n: int): bool: ret _by_digits(a, n) end
+end
+
+func _bits(x: int): u64: ret x as u64 end
+func _bits(x: u32): u64: ret x end
+func _bits(x: i64): u64: ret x as u64 end
+func _bits(x: u64): u64: ret x end
+
+func _from_bits(_like: int, x: u64): int: ret x as int end
+func _from_bits(_like: u32, x: u64): u32: ret x as u32 end
+func _from_bits(_like: i64, x: u64): i64: ret x as i64 end
+func _from_bits(_like: u64, x: u64): u64: ret x end
+
+func _scatter<T>(a: T*, out: T*, n: int, base: u64, shift: u64, mask: u64, starts: u32*):
+    repeat n in i:
+        x := a[i]
+        digit := ((_bits(x) - base) >> shift) & mask
+        at := starts[digit]
+        out[at] = x
+        starts[digit] = at + 1
+    end
+end
+
+func _settle<T>(from: T*, a: T*, n: int, most: int): bool:
+    mut left := most
+    mut top := from[0]
+    a[0] = top
+    mut i := 1
+    until i < n:
+        x := from[i]
+        if x < top:
+            a[i] = top
+            mut at := i - 1
+            until at > 0 and x < a[at - 1]:
+                a[at] = a[at - 1]
+                at--
+            end
+            a[at] = x
+            left -= i - at
+            if left < 0: ret false end
+        else:
+            a[i] = x
+            top = x
+        end
+        i++
+    end
+    ret true
+end
+
+func _one_digit<T>(a: T*, other: T*, n: int, base: u64, top: int, counts: u32*): bool:
+    mut width := 1
+    until (n - 1) >> width != 0: width++ end
+    shift := (top - width) as u64
+    digits := 1 << width
+    repeat digits in i: counts[i] = 0 end
+    repeat n in i: counts[(_bits(a[i]) - base) >> shift]++ end
+    mut next := 0 as u32
+    mut most := 0 as u32
+    repeat digits in i:
+        some := counts[i]
+        most = most < some ? some : most
+        counts[i] = next
+        next += some
+    end
+    if most > _CROWD as u32: ret false end
+    _scatter(a, other, n, base, shift, (digits - 1) as u64, counts)
+    ret _settle(other, a, n, n * _CROWD)
+end
+
+func _order_runs<T>(a: T*, other: T*, n: int, base: u64, shift: u64, counts: u32*):
+    mut from := 0
+    until from < n:
+        run := (_bits(a[from]) - base) >> shift
+        mut next := from + 1
+        until next < n and (_bits(a[next]) - base) >> shift == run: next++ end
+        if next - from > 1:
+            part := ((a as u64) + (from as u64) * size(T)) as T*
+            _order_digits(part, other, next - from, counts, false)
+        end
+        from = next
+    end
+end
+
+func _tally<T>(a: T*, n: int, low: T, values: int, counts: u32*):
+    base := _bits(low)
+    repeat values in i: counts[i] = 0 end
+    repeat n in i: counts[_bits(a[i]) - base]++ end
+    mut at := 0
+    repeat values in i:
+        x := _from_bits(low, base + i as u64)
+        stop := at + counts[i] as int
+        until at < stop:
+            a[at] = x
+            at++
+        end
+    end
+end
+
+func _clustered<T>(a: T*, n: int, base: u64, shift: u64): bool:
+    mut same := 0
+    mut last := 0 as u64
+    repeat _SAMPLES in i:
+        digit := (_bits(a[i * (n / _SAMPLES)]) - base) >> shift
+        same += (digit == last) as int
+        last = digit
+    end
+    ret same > _SAMPLES / 4
+end
+
+func _order_digits<T>(a: T*, other: T*, n: int, counts: u32*, picky: bool): bool:
+    if _settle(a, a, n, n / 2): ret true end
+    mut low := a[0]
+    mut high := low
+    repeat n in i:
+        x := a[i]
+        low = x < low ? x : low
+        high = high < x ? x : high
+    end
+    base := _bits(low)
+    range := _bits(high) - base
+    if range < _TALLY as u64 and range <= n as u64:
+        _tally(a, n, low, range as int + 1, counts)
+        ret true
+    end
+    mut width := 1
+    until n >> width != 0: width++ end
+    width = (width + 3) / 2
+    mut top := 1
+    until top < 64 and range >> (top as u64) != 0: top++ end
+    if top <= width * 2: width = (top + 1) / 2 end
+    shift := (top - width * 2 > 0 ? top - width * 2 : 0) as u64
+    far := shift + width as u64
+    if picky and shift > 0 and _clustered(a, n, base, far): ret false end
+    if shift > 0 and n <= _TALLY and _one_digit(a, other, n, base, top, counts): ret true end
+    digits := 1 << width
+    mask := (digits - 1) as u64
+    highs := ((counts as u64) + (digits as u64) * 4) as u32*
+    repeat digits * 2 in i: counts[i] = 0 end
+    repeat n in i:
+        key := (_bits(a[i]) - base) >> shift
+        counts[key & mask]++
+        highs[key >> (width as u64)]++
+    end
+    mut next_low := 0 as u32
+    mut next_high := 0 as u32
+    repeat digits in i:
+        some := counts[i]
+        counts[i] = next_low
+        next_low += some
+        more := highs[i]
+        highs[i] = next_high
+        next_high += more
+    end
+    _scatter(a, other, n, base, shift, mask, counts)
+    _scatter(other, a, n, base, far, mask, highs)
+    if shift > 0 and not _settle(a, a, n, n / 2): _order_runs(a, other, n, base, shift, counts) end
+    ret true
+end
+
+func _by_digits<T>(a: T*, n: int): bool:
+    bytes := (n as u64) * size(T)
+    room := mem.Allocate(bytes + (_TALLY as u64) * 4)
+    if room == null: ret false end
+    done := _order_digits(a, room as T*, n, ((room as u64) + bytes) as u32*, true)
+    mem.Free(room)
+    ret done
+end

@@ -511,6 +511,7 @@ All of it lives in `compiler/nativegen/`:
 | `ng_cfg.salam`                                                     | CFG, reverse postorder, dominators, dominance frontiers, mem2reg                                                                                                                    |
 | `ng_sroa.salam`                                                    | Splits struct locals into one scalar per field                                                                                                                                      |
 | `ng_inline.salam`                                                  | Inlines small functions from a cache of already optimized bodies                                                                                                                    |
+| `ng_envcall.salam`                                                 | Calls the function of a closure directly when the closure is made in the same function, so it can be inlined                                                                        |
 | `ng_tailrec.salam`                                                 | Turns self tail calls into loops, with an add or multiply accumulator                                                                                                               |
 | `ng_tailc.salam`                                                   | Turns a last call into a jump on x86-64, and drops the frame when no other call is left                                                                                             |
 | `ng_opt.salam`                                                     | Constant folding, block merging, jump threading, if-conversion, dead code elimination                                                                                               |
@@ -1759,7 +1760,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,sloan,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz,fxarg,armout,pibulk,rlpath,spdead,revsub,sxsub,kcold,shlmul,lshl,subnar,negmul,fpun,hilo,loadk,iptra,kbimm,logtst,sfcmp,onebig,brdiam,subinv,sgearly,setzr,sccuse,kblate,zeroarg,immarg,amtadd,sgbit,loop32,vpidx,vtwin,kduo,fduo,kmul,kscmp,tcall,subip,zxld,livecnt,pitch,vcomm,dstep,vdown,cfbit,fxwide,cmpsel,lvbase,lvflt,vf3,fcsel,fabsop,fsqrt,fmadd,unest,aggst,divpair,coldloan,growout`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,sloan,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz,fxarg,armout,pibulk,rlpath,spdead,revsub,sxsub,kcold,shlmul,lshl,subnar,negmul,fpun,hilo,loadk,iptra,kbimm,logtst,sfcmp,onebig,brdiam,subinv,sgearly,setzr,sccuse,kblate,zeroarg,immarg,amtadd,sgbit,loop32,vpidx,vtwin,kduo,fduo,kmul,kscmp,tcall,subip,zxld,livecnt,pitch,vcomm,dstep,vdown,cfbit,fxwide,cmpsel,lvbase,lvflt,vf3,fcsel,fabsop,fsqrt,fmadd,unest,aggst,divpair,coldloan,growout,envcall`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the
@@ -2102,6 +2103,27 @@ CPU time against the code before, median of 14 alternating pairs (`benchmark/bvr
 | `vec_push`     |  0.61 |
 | `bytes_push`   |  0.67 |
 | `vec_push_pop` |  0.70 |
+
+## Calls of known closures
+
+A closure is a pointer to its environment: the address of its function, then the
+captured values. Calling one loads that address and calls it with the
+environment as the first argument, so the inliner could not see the callee. This
+was so even when `fold(xs, (x: int): ret x * k end)` had been inlined into the
+function that builds the closure.
+
+`ng_envcall` looks at each such call. When the environment is a global one (a
+closure that captures nothing), or when one store in the function fills its
+first slot and runs before every path to the call, the call names the function
+directly. Nothing writes that slot after the closure is built. The pass runs
+before the inliner and again after it, up to three more rounds, because
+inlining `fold` is what makes its closure parameters known. Those later rounds
+look only at the calls that just became known, so other calls in the function do
+not get a second chance to be inlined. Calls of a closure that came in from
+outside, or that is one of two, stay as they are.
+
+`closure_hof_chain` in `benchmark/bvr` takes 0.41 of its former CPU time (median
+of 20 alternating pairs). `SALAM_NG_OFF=envcall` turns it off.
 
 ## Merge loops without a branch
 

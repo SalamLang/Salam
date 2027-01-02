@@ -636,6 +636,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- On Windows `rawsock.ConnectUnixTimeout`, and with it a `connectTimeoutMS` of `db.mongodb` over a Unix socket, also limits the connect itself. Before, the limit was only for reads and writes, so a server that did not accept could block the caller. Linux and macOS are unchanged.
 - C backend: a program that calls `DeepCopy` builds again when a package it uses turns a struct with a `dyn` field into another `dyn`, as `db` does. The C compiler reported "no member named `_u___dcopy`".
 - A local variable or parameter with the name of an imported package, such as `mem` or `os`, no longer gets a false E146 when one of its methods is called.
 - On the C backend, the receiver of a method call and the function value of a call run before the arguments, as on the other backends. In `make().Two(a(), b())` the call to `make()` ran after `a()` and `b()`.

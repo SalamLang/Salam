@@ -641,6 +641,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- C backend: `salam build` builds again after `SALAM_STD` points to another standard library. The program of the earlier build was kept.
 - On Windows `rawsock.ConnectUnixTimeout`, and with it a `connectTimeoutMS` of `db.mongodb` over a Unix socket, also limits the connect itself. Before, the limit was only for reads and writes, so a server that did not accept could block the caller. Linux and macOS are unchanged.
 - `Vector.Reserve(n)` with `n` smaller than the length wrote past its new memory when the vector borrows its elements, as a blob of a held database row and a list decoded from JSON in an API route do. All elements were copied into the smaller room. It now always makes room for the elements that are there.
 - C backend: a program that calls `DeepCopy` builds again when a package it uses turns a struct with a `dyn` field into another `dyn`, as `db` does. The C compiler reported "no member named `_u___dcopy`".

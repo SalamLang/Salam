@@ -168,3 +168,23 @@ dirbuild() {
 check dirbuild x
 check dirbuild y
 echo "shared build dir: $(./both)"
+
+echo "== another standard library"
+mkdir std1 std2
+cp -R "$SALAM_STD" std1/std
+cp -R "$SALAM_STD" std2/std
+sed 's/pub func Len(): int: ret this.count end/pub func Len(): int: ret this.count + 1000 end/' \
+    "$SALAM_STD/collections/vector.salam" >std2/std/collections/vector.salam
+cat >q.salam <<'EOF'
+func main:
+    mut v := Vector {} as Vector<int>
+    v.Push(1)
+    println v.Len()
+end
+EOF
+export SALAM_STD="$work/std1/std"
+check build
+first=$(./q)
+export SALAM_STD="$work/std2/std"
+check build
+echo "std: $first then $(./q)"

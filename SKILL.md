@@ -1454,7 +1454,7 @@ not the libraries.
   `fmt.Hex(n as u64)`.
 - **`conv`**: `FormatInt FormatUint FormatHex FormatBool FormatFloat`
   (shortest round-trip) `FormatFloatShort` (6 digits, like `%g`)
-  `FormatFloatPrec IsNaNF`. The parsers `ParseInt` (i64), `Atoi` (int),
+  `FormatFloatPrec IsNaNF`. The parsers `ParseInt` (i64), `ParseUint` (u64), `Atoi` (int),
   `ParseFloat`, `ParseBool` and `ParseHex` all `throw` (context `conv`):
   `Syntax` for an empty string, a sign with no digits or any stray character
   (`12abc`, `1,5`, `1_000` and `12.5` in `ParseInt`, `"True"`; `ParseFloat` takes `_` between digits like a float literal, so `1_000.5` is fine but `1__0`, `_1`, `1_` throw), with
@@ -1463,7 +1463,7 @@ not the libraries.
   `conv.invalid_char`, `conv.not_bool`, `conv.overflow`. Spaces around, one
   sign and Persian/Arabic digits are accepted; `ParseBool` reads
   `true 1 yes on` / `false 0 no off`. For a default use `ParseIntOr(s, fallback)`,
-  `AtoiOr`, `ParseFloatOr`, `ParseBoolOr`, `ParseHexOr`. The string methods
+  `ParseUintOr`, `AtoiOr`, `ParseFloatOr`, `ParseBoolOr`, `ParseHexOr`. The string methods
   `to_int`/`to_float` stay lenient (0).
 - **`text`**: `ToUtf16(str): void*` (yours to `mem.Free`), `FromUtf16(void*): str`,
   `Utf16Len` (what JavaScript and browsers count), `Utf16UnitAt` (no bounds

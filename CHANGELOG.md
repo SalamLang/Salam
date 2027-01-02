@@ -630,6 +630,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- C backend: a program that calls `DeepCopy` builds again when a package it uses turns a struct with a `dyn` field into another `dyn`, as `db` does. The C compiler reported "no member named `_u___dcopy`".
 - C backend, `--asan` and `salam test --leaks`: a program no longer fails to build with "static declaration follows non-static declaration" when a generic function calls a `pub inline` function of another package that uses a private helper there, such as `str.BufAppend`.
 - `excel`: `Sheet.Find` gives the cells row by row. The order used to follow the hash map inside the sheet and could change from one release to the next.
 - Web pages with an `each` followed by a variable of the same scope no longer stop with "Identifier 'i' has already been declared", which left every button dead. It took a file that uses all of `i`, `j`, `k`, `t` and `u`. Pages that draw off screen with `ui.RenderPage` were hit by it too.

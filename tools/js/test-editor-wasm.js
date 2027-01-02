@@ -220,21 +220,33 @@ global.Module.onRuntimeInitialized = () => {
       );
     }
     const ui = cases.find((c) => c.name.indexOf("shipped std cache") >= 0).src;
+    // The heap grows in steps of some MB and where a step falls depends on the
+    // layout of the program, so a leak is measured in the bytes in use.
+    const bytesInUse = () => {
+      const info = _malloc(64);
+      _mallinfo(info);
+      const used = new DataView(HEAPU8.buffer).getUint32(info + 28, true);
+      _free(info);
+      return used;
+    };
     const heap = [];
+    const live = [];
     let rebuilt = true;
     for (let i = 0; i < 40; i++) {
       const line = "    println ui.ScopeRuns()\n";
       lay(ui.replace(line, line.repeat(i + 1)), "en");
       rebuilt = rebuilt && Module._salam_web_last_failed() === 0;
       heap.push(_sbrk(0) >>> 0);
+      live.push(bytesInUse());
     }
-    const grown = Math.max(...heap.slice(10)) - heap[9];
+    const grown = live[39] - live[9];
     const peak = Math.max(...heap);
     console.log("heap in MB: " + heap.map((n) => n >> 20).join(" "));
+    console.log("in use in KB: " + live.map((n) => n >> 10).join(" "));
     check(
-      "rebuilding a UI page does not keep growing the heap",
-      rebuilt && grown < 8388608 && peak < 536870912,
-      grown + " bytes of growth over 30 builds, peak " + peak,
+      "rebuilding a UI page does not keep more and more memory",
+      rebuilt && live[9] > 1048576 && grown < 2097152 && peak < 536870912,
+      grown + " more bytes in use after 30 builds, peak " + peak,
     );
     const stdin = Module.cwrap("salam_web_set_stdin", "string", [
       "string",

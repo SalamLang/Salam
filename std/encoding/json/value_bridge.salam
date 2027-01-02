@@ -7,6 +7,11 @@ import conv
 import str
 import mem
 
+const ONES := 0x0101010101010101 as u64
+const TOPS := 0x8080808080808080 as u64
+const QUOTES := 0x2222222222222222 as u64
+const SLASHES := 0x5C5C5C5C5C5C5C5C as u64
+
 @en "JSONOptions"
 @fa "گزینه‌های جیسون"
 pub struct JSONOptions:
@@ -21,11 +26,12 @@ pub struct JSONOptions:
     pub ignore_null: bool = false
 end
 
-func _skip_ws_n(s: str, n: int, i: int): int:
+inline func _skip_ws_n(s: str, n: int, i: int): int:
+    bp := _bp(s)
     mut p := i
     until p < n:
-        c := _ub(_bp(s), p)
-        if c != 32 and c != 9 and c != 10 and c != 13: ret p end
+        c := _ub(bp, p)
+        if c > 32 or (c != 32 and c != 10 and c != 13 and c != 9): ret p end
         p++
     end
     ret p
@@ -33,58 +39,85 @@ end
 
 func _skip_ws(s: str, i: int): int: ret _skip_ws_n(s, str.ByteLen(s), i) end
 
-func _pstr_n(s: str, n: int, i: int, endpos &: int, err &: Error): str:
-    bp := _bp(s)
-    if i >= n or _ub(bp, i) != 34:
-        err = Error.At(ErrorKind.Syntax, `expected '"'`, i)
-        endpos = i
-        ret ""
+func _fail_at(err &: Error, kind: ErrorKind, message: str, at: int): int:
+    err = Error.At(kind, message, at)
+    ret -1
+end
+
+func _fail_end(err &: Error, n: int, at: int, message: str): int:
+    if at >= n: ret _fail_at(err, ErrorKind.UnexpectedEnd, "unexpected end of input", at) end
+    ret _fail_at(err, ErrorKind.Syntax, message, at)
+end
+
+if SALAM_JS or not (SALAM_ARCH_X64 or SALAM_ARCH_ARM64):
+    inline func _plain_run(bp: i8*, n: int, i: int): int: ret i end
+else:
+    inline func _plain_run(bp: i8*, n: int, i: int): int:
+        mut p := i
+        until p + 8 <= n:
+            word := ((bp as i64 + (p as i64)) as u64*)[0]
+            a := word ^ QUOTES
+            b := word ^ SLASHES
+            hits := (((a - ONES) & ~a) | ((b - ONES) & ~b)) & TOPS
+            if hits != 0: ret p + ((((((hits & -hits) - 1) & ONES) * ONES) >> 56) as int) - 1 end
+            p += 8
+        end
+        ret p
     end
-    mut sb := str.NewBuilder()
-    defer str.BufFree(sb)
-    mut p := i + 1
+end
+
+func _ptext(s: str, n: int, i: int, text &: str, err &: Error): int:
+    bp := _bp(s)
+    start := i + 1
+    mut p := _plain_run(bp, n, start)
     until p < n:
         c := _ub(bp, p)
         if c == 34:
-            endpos = p + 1
-            ret str.BufStr(sb)
+            text = __jdslice(s, start, p)
+            ret p + 1
+        end
+        if c == 92: break end
+        p++
+    end
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    _pp_put(sb, bp, start, p)
+    ret _ptext_rest(s, n, p, sb, text, err)
+end
+
+func _ptext_rest(
+    s: str, n: int, i: int, sb &: str.StringBuilder, text &: str, err &: Error
+): int:
+    bp := _bp(s)
+    mut p := i
+    until p < n:
+        c := _ub(bp, p)
+        if c == 34:
+            text = str.BufStr(sb)
+            ret p + 1
         end
         if c == 92:
             p++
-            if p >= n:
-                err = Error.At(ErrorKind.UnexpectedEnd, "unexpected end of input", p)
-                endpos = p
-                ret str.BufStr(sb)
-            end
+            if p >= n: break end
             e := _ub(bp, p)
-            if e == 34: str.BufAppendChar(sb, 34)
-            else e == 92: str.BufAppendChar(sb, 92)
-            else e == 47: str.BufAppendChar(sb, 47)
-            else e == 98: str.BufAppendChar(sb, 8)
+            if e == 98: str.BufAppendChar(sb, 8)
             else e == 102: str.BufAppendChar(sb, 12)
             else e == 110: str.BufAppendChar(sb, 10)
             else e == 114: str.BufAppendChar(sb, 13)
             else e == 116: str.BufAppendChar(sb, 9)
             else e == 117:
                 q := __jdcp(s, p, sb)
-                if q < 0:
-                    err = Error.At(ErrorKind.Syntax, "invalid \\u escape", p)
-                    endpos = p
-                    ret str.BufStr(sb)
-                end
+                if q < 0: ret _fail_at(err, ErrorKind.Syntax, "invalid \\u escape", p) end
                 p = q
             else:
                 str.BufAppendChar(sb, e)
             end
-            p++
         else:
             str.BufAppendChar(sb, c)
-            p++
         end
+        p++
     end
-    err = Error.At(ErrorKind.UnexpectedEnd, "unexpected end of input", p)
-    endpos = p
-    ret str.BufStr(sb)
+    ret _fail_at(err, ErrorKind.UnexpectedEnd, "unexpected end of input", p)
 end
 
 func _drop_texts(v: value.Value):
@@ -108,171 +141,156 @@ func _drop_tree(v &: value.Value):
 end
 
 func _pval(s: str, i: int, endpos &: int, err &: Error): value.Value:
-    ret _pval_d_n(s, str.ByteLen(s), i, endpos, err, 0)
+    mut out := value.Value {}
+    stop := _pval_to(s, str.ByteLen(s), i, out, err, 0)
+    if stop < 0:
+        endpos = i
+        ret value.ValueNull()
+    end
+    endpos = stop
+    ret out
 end
 
-func _pval_d_n(s: str, n: int, i: int, endpos &: int, err &: Error, depth: int): value.Value:
-    if err.message != "":
-        endpos = i
-        ret value.ValueNull()
-    end
+func _pval_to(s: str, n: int, i: int, out &: value.Value, err &: Error, depth: int): int:
     if depth > 512:
-        err = Error.At(ErrorKind.OutOfRange, "JSON nesting is deeper than 512 levels", i)
-        endpos = i
-        ret value.ValueNull()
+        ret _fail_at(err, ErrorKind.OutOfRange, "JSON nesting is deeper than 512 levels", i)
     end
-    p0 := _skip_ws_n(s, n, i)
-    if p0 >= n:
-        err = Error.At(ErrorKind.UnexpectedEnd, "unexpected end of input", p0)
-        endpos = p0
-        ret value.ValueNull()
-    end
+    p := _skip_ws_n(s, n, i)
+    if p >= n: ret _fail_at(err, ErrorKind.UnexpectedEnd, "unexpected end of input", p) end
     bp := _bp(s)
-    c := _ub(bp, p0)
+    c := _ub(bp, p)
     if c == 34:
-        mut ep := p0
-        text := _pstr_n(s, n, p0, ep, err)
-        endpos = ep
-        if err.message != "":
-            mem.Free(text as void*)
-            ret value.ValueNull()
-        end
-        ret value.ValueString(text)
+        stop := _ptext(s, n, p, out.s, err)
+        if stop >= 0: out.kind = value.KindString end
+        ret stop
     end
-    if c == 123:
-        mut out := value.NewValueObject()
-        mut q := _skip_ws_n(s, n, p0 + 1)
-        if q < n and _ub(bp, q) == 125:
-            endpos = q + 1
-            ret out
-        end
-        until true:
-            q = _skip_ws_n(s, n, q)
-            if q >= n or _ub(bp, q) != 34:
-                err = q >= n ? Error.At(
-                    ErrorKind.UnexpectedEnd, "unexpected end of input", q
-                ) : Error.At(ErrorKind.Syntax, "expected object key", q)
-                endpos = q
-                break
-            end
-            mut kend := q
-            key := _pstr_n(s, n, q, kend, err)
-            if err.message != "":
-                mem.Free(key as void*)
-                endpos = kend
-                break
-            end
-            q = _skip_ws_n(s, n, kend)
-            if q >= n or _ub(bp, q) != 58:
-                err = q >= n ? Error.At(
-                    ErrorKind.UnexpectedEnd, "unexpected end of input", q
-                ) : Error.At(ErrorKind.Syntax, "expected ':'", q)
-                mem.Free(key as void*)
-                endpos = q
-                break
-            end
-            mut vend := q + 1
-            v := _pval_d_n(s, n, q + 1, vend, err, depth + 1)
-            if err.message != "":
-                mem.Free(key as void*)
-                endpos = vend
-                break
-            end
-            if value.ObjectHas(out, key):
-                mut old := value.ObjectGet(out, key)
-                _drop_tree(old)
-                value.ObjectSet(out, key, v)
-                mem.Free(key as void*)
-            else:
-                value.ObjectSet(out, key, v)
-            end
-            q = _skip_ws_n(s, n, vend)
-            if q < n and _ub(bp, q) == 44:
-                q++
-                continue
-            end
-            if q < n and _ub(bp, q) == 125:
-                endpos = q + 1
-                ret out
-            end
-            err = q >= n ? Error.At(
-                ErrorKind.UnexpectedEnd, "unexpected end of input", q
-            ) : Error.At(ErrorKind.Syntax, "expected ',' or '}'", q)
-            endpos = q
+    if c == 123: ret _pobj(s, n, p, out, err, depth) end
+    if c == 91: ret _parr(s, n, p, out, err, depth) end
+    if c == 116 and p + 4 <= n and _match_at(bp, p, _bp("true"), 4):
+        out = value.ValueBool(true)
+        ret p + 4
+    end
+    if c == 102 and p + 5 <= n and _match_at(bp, p, _bp("false"), 5):
+        out = value.ValueBool(false)
+        ret p + 5
+    end
+    if c == 110 and p + 4 <= n and _match_at(bp, p, _bp("null"), 4):
+        ret p + 4
+    end
+    ret _pnum(s, n, p, out, err)
+end
+
+func _pobj(s: str, n: int, i: int, out &: value.Value, err &: Error, depth: int): int:
+    bp := _bp(s)
+    out.kind = value.KindObject
+    mut p := _skip_ws_n(s, n, i + 1)
+    if p < n and _ub(bp, p) == 125: ret p + 1 end
+    until true:
+        p = _skip_ws_n(s, n, p)
+        if p >= n or _ub(bp, p) != 34:
+            p = _fail_end(err, n, p, "expected object key")
             break
         end
-        _drop_tree(out)
-        ret value.ValueNull()
-    end
-    if c == 91:
-        mut out := value.NewValueArray()
-        mut q := _skip_ws_n(s, n, p0 + 1)
-        if q < n and _ub(bp, q) == 93:
-            endpos = q + 1
-            ret out
-        end
-        until true:
-            mut vend := q
-            v := _pval_d_n(s, n, q, vend, err, depth + 1)
-            if err.message != "":
-                endpos = vend
-                break
-            end
-            value.ArrayPush(out, v)
-            q = _skip_ws_n(s, n, vend)
-            if q < n and _ub(bp, q) == 44:
-                q++
-                continue
-            end
-            if q < n and _ub(bp, q) == 93:
-                endpos = q + 1
-                ret out
-            end
-            err = q >= n ? Error.At(
-                ErrorKind.UnexpectedEnd, "unexpected end of input", q
-            ) : Error.At(ErrorKind.Syntax, "expected ',' or ']'", q)
-            endpos = q
+        mut key := ""
+        p = _ptext(s, n, p, key, err)
+        if p < 0: break end
+        p = _skip_ws_n(s, n, p)
+        if p >= n or _ub(bp, p) != 58:
+            mem.Free(key as void*)
+            p = _fail_end(err, n, p, "expected ':'")
             break
         end
-        _drop_tree(out)
-        ret value.ValueNull()
+        mut item := value.Value {}
+        p = _pval_to(s, n, p + 1, item, err, depth + 1)
+        if p < 0:
+            mem.Free(key as void*)
+            break
+        end
+        if not value._add_field(out, key, item):
+            mut old := value.ObjectGet(out, key)
+            _drop_tree(old)
+            value.ObjectSet(out, key, item)
+            mem.Free(key as void*)
+        end
+        p = _skip_ws_n(s, n, p)
+        c := p < n ? _ub(bp, p) : 0
+        if c == 125: ret p + 1 end
+        if c != 44:
+            p = _fail_end(err, n, p, "expected ',' or '}'")
+            break
+        end
+        p++
     end
-    if p0 + 4 <= n and _match_at(bp, p0, _bp("true"), 4):
-        endpos = p0 + 4
-        ret value.ValueBool(true)
+    _drop_tree(out)
+    out = value.ValueNull()
+    ret p
+end
+
+func _parr(s: str, n: int, i: int, out &: value.Value, err &: Error, depth: int): int:
+    bp := _bp(s)
+    out.kind = value.KindArray
+    mut p := _skip_ws_n(s, n, i + 1)
+    if p < n and _ub(bp, p) == 93: ret p + 1 end
+    until true:
+        mut item := value.Value {}
+        p = _pval_to(s, n, p, item, err, depth + 1)
+        if p < 0: break end
+        out.arr.Push(item)
+        p = _skip_ws_n(s, n, p)
+        c := p < n ? _ub(bp, p) : 0
+        if c == 93: ret p + 1 end
+        if c != 44:
+            p = _fail_end(err, n, p, "expected ',' or ']'")
+            break
+        end
+        p++
     end
-    if p0 + 5 <= n and _match_at(bp, p0, _bp("false"), 5):
-        endpos = p0 + 5
-        ret value.ValueBool(false)
+    _drop_tree(out)
+    out = value.ValueNull()
+    ret p
+end
+
+func _pnum(s: str, n: int, i: int, out &: value.Value, err &: Error): int:
+    bp := _bp(s)
+    neg := _ub(bp, i) == 45
+    start := neg ? i + 1 : i
+    mut p := start
+    mut acc := 0 as i64
+    until p < n and p - start < 18:
+        d := _ub(bp, p) - 48
+        if d < 0 or d > 9: break end
+        acc = acc * 10 + (d as i64)
+        p++
     end
-    if p0 + 4 <= n and _match_at(bp, p0, _bp("null"), 4):
-        endpos = p0 + 4
-        ret value.ValueNull()
+    next := p < n ? _ub(bp, p) : 0
+    plain := next != 46 and next != 101 and next != 69 and (next < 48 or next > 57)
+    if plain and p > start and (p == start + 1 or _ub(bp, start) != 48):
+        out.kind = value.KindInt
+        out.i = neg ? -acc : acc
+        ret p
     end
-    ep := _jnum_n(s, n, p0)
-    if ep < 0 or ep == p0:
-        err = Error.At(ErrorKind.Syntax, "invalid value", p0)
-        endpos = p0
-        ret value.ValueNull()
+    ret _pnum_rest(s, n, i, out, err)
+end
+
+func _pnum_rest(s: str, n: int, i: int, out &: value.Value, err &: Error): int:
+    stop := _jnum_n(s, n, i)
+    if stop <= i: ret _fail_at(err, ErrorKind.Syntax, "invalid value", i) end
+    text := __jdslice(s, i, stop)
+    defer mem.Free(text as void*)
+    if not __jdfractional(s, i, stop):
+        mut fits := true
+        v := _parse_i64(text, fits)
+        if fits:
+            out = value.ValueInt(v)
+            ret stop
+        end
     end
-    numtext := __jdslice(s, p0, ep)
-    defer mem.Free(numtext as void*)
-    endpos = ep
-    mut fits := true
-    mut v := 0 as i64
-    if str.Contains(numtext, ".") or str.Contains(numtext, "e") or str.Contains(numtext, "E"):
-        fits = false
-    else:
-        v = _parse_i64(numtext, fits)
-    end
-    if fits: ret value.ValueInt(v) end
-    f := numtext.ToFloat()
+    f := text.ToFloat()
     if f != 0.0 and f / 2.0 == f:
-        err = Error.At(ErrorKind.OutOfRange, "number does not fit in a 64-bit float", p0)
-        endpos = p0
-        ret value.ValueNull()
+        ret _fail_at(err, ErrorKind.OutOfRange, "number does not fit in a 64-bit float", i)
     end
-    ret value.ValueFloat(f)
+    out = value.ValueFloat(f)
+    ret stop
 end
 
 func _parse_i64(text: str, fits &: bool): i64:

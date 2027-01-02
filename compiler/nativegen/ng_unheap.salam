@@ -1,0 +1,500 @@
+package nativegen
+
+const UH_MAX_SIZE := 1024
+const UH_MAX_LEAVES := 64
+const UH_MAX_PLACES := 192
+const UH_MAX_GROW := 400
+
+struct Uh:
+    pub size: int = 0
+    pub zeroed: bool = false
+    pub off: Vector<int> = Vector {}
+    pub typ: Vector<int> = Vector {}
+    pub slot: Vector<int> = Vector {}
+    pub acc: Vector<int> = Vector {}
+    pub at: Vector<int> = Vector {}
+    pub frees: Vector<int> = Vector {}
+    pub cmps: Vector<int> = Vector {}
+    pub calls: Vector<int> = Vector {}
+end
+
+func uh_free(s &: Uh):
+    s.off.Free()
+    s.typ.Free()
+    s.slot.Free()
+    s.acc.Free()
+    s.at.Free()
+    s.frees.Free()
+    s.cmps.Free()
+    s.calls.Free()
+end
+
+func calls_free(g &: Ng, i: int): bool:
+    cv := g.i_a[i]
+    ret cv >= 0 and g.v_kind[cv] == VK_GLB and g.sym_free >= 0 and g.v_def[cv] == g.sym_free
+end
+
+func unheap_on(g &: Ng): bool: ret g.release and not g.off_unheap end
+
+func late_fn(g &: Ng, s: int): bool:
+    ret (not g.off_strlate and s == g.sym_strlen) or (unheap_on(g) and s == g.sym_free)
+end
+
+func late_turn(g &: Ng, s: int): bool:
+    if not g.off_strlate and s == g.sym_strlen: ret g.late_str end
+    if unheap_on(g) and s == g.sym_free: ret g.late_free end
+    ret not g.late_str and not g.late_free
+end
+
+func null_val(g &: Ng, v: int): bool:
+    ret v >= 0 and (g.v_kind[v] == VK_ZERO or (g.v_kind[v] == VK_INT and g.v_i[v] == 0))
+end
+
+func uh_site(g &: Ng, i: int, s &: Uh): bool:
+    if g.i_op[i] != OP_CALL or g.i_res[i] < 0: ret false end
+    fv := g.i_a[i]
+    if fv < 0 or g.v_kind[fv] != VK_GLB or g.v_def[fv] < 0: ret false end
+    nm := tab_str(g.syms, g.v_def[fv])
+    zeroed := nm == "salam_mem_MustAllocateZeroed_u64"
+    grown := nm == "salam_mem_MustReallocate_void_ptr_u64"
+    if not zeroed and not grown and nm != "salam_mem_MustAllocate_u64": ret false end
+    if grown and not null_val(g, g.pool[g.i_ps[i]]): ret false end
+    n := g.pool[g.i_ps[i] + (grown ? 3 : 0)]
+    if not is_cint(g, n) or g.v_i[n] < 1 or g.v_i[n] > UH_MAX_SIZE: ret false end
+    s.size = g.v_i[n] as int
+    s.zeroed = zeroed
+    ret true
+end
+
+func uh_leaf(g &: Ng, s &: Uh, off: int, t: int): bool:
+    size := tsize(g, t)
+    if off < 0 or off + size > s.size or is_agg(g, t) or is_vec(g, t) or t == T_I128: ret false end
+    repeat s.off.Len() in k:
+        lo := s.off[k]
+        if lo == off and (s.typ[k] == t or pun_ok(g, s.typ[k], t)): ret true end
+        if lo < off + size and off < lo + tsize(g, s.typ[k]): ret false end
+    end
+    if s.off.Len() >= UH_MAX_LEAVES: ret false end
+    s.off.Push(off)
+    s.typ.Push(t)
+    ret true
+end
+
+func uh_leaves(g &: Ng, s &: Uh, off: int, t: int): bool:
+    if t == T_V2F64 and g.arch == NG_ARCH_X64:
+        ret uh_leaf(g, s, off, T_F64) and uh_leaf(g, s, off + 8, T_F64)
+    end
+    ret uh_leaf(g, s, off, t)
+end
+
+func uh_slot(g &: Ng, s &: Uh, off: int): int:
+    repeat s.off.Len() in k:
+        if s.off[k] == off: ret s.slot[k] end
+    end
+    fail(g, "native backend: heap block without a slot in " + tab_str(g.syms, g.f_sym))
+    ret -1
+end
+
+func lane_ok(g &: Ng, v: int, depth: int): bool:
+    k := g.v_kind[v]
+    if k == VK_ZERO or k == VK_UNDEF: ret true end
+    if k != VK_INS or depth > 12: ret false end
+    d := g.v_def[v]
+    op := g.i_op[d]
+    if op == OP_VPAIR or op == OP_VBCAST: ret true end
+    if op == OP_LOAD: ret (g.i_f[d] & (IF_VOLATILE | IF_ATOMIC)) == 0 end
+    if op != OP_FADD and op != OP_FSUB and op != OP_FMUL and op != OP_FDIV: ret false end
+    ret lane_ok(g, g.i_a[d], depth + 1) and lane_ok(g, g.i_b[d], depth + 1)
+end
+
+func lane_of(g &: Ng, v: int, lane: int, memo &: HashMap<i64, int>): int:
+    k := g.v_kind[v]
+    if k == VK_ZERO: ret new_val(g, VK_FLT, T_F64, 0 as i64) end
+    if k == VK_UNDEF: ret new_val(g, VK_UNDEF, T_F64, 0 as i64) end
+    d := g.v_def[v]
+    op := g.i_op[d]
+    if op == OP_VPAIR: ret lane == 0 ? g.i_a[d] : g.i_b[d] end
+    if op == OP_VBCAST: ret g.i_a[d] end
+    key := (v as i64) * 2 + lane as i64
+    if memo.Has(key): ret memo.Get(key) end
+    mut r := -1
+    if op == OP_LOAD:
+        at := lg_ins(g, d, OP_ADDR, T_PTR, g.i_a[d], -1)
+        g.i_x[g.v_def[at]] = 1
+        g.i_d[g.v_def[at]] = (lane * 8) as i64
+        r = lg_ins(g, d, OP_LOAD, T_F64, at, -1)
+    else:
+        a := lane_of(g, g.i_a[d], lane, memo)
+        b := lane_of(g, g.i_b[d], lane, memo)
+        r = lg_ins(g, d, op, T_F64, a, b)
+    end
+    memo.Put(key, r)
+    ret r
+end
+
+func uh_collect(g &: Ng, v: int, off: int, s &: Uh, ix &: UseIdx): bool:
+    mut e := v < ix.uh.Len() ? ix.uh[v] : -1
+    until e >= 0:
+        i := ix.ui[e]
+        e = ix.un[e]
+        op := g.i_op[i]
+        plain := (g.i_f[i] & (IF_VOLATILE | IF_ATOMIC)) == 0
+        if op == OP_LOAD and plain:
+            if not uh_leaves(g, s, off, g.i_ty[i]): ret false end
+            s.acc.Push(i)
+            s.at.Push(off)
+        else op == OP_STORE and plain and g.i_a[i] != v:
+            t := g.v_ty[g.i_a[i]]
+            if not uh_leaves(g, s, off, t) or (is_vec(g, t) and not lane_ok(g, g.i_a[i], 0)): ret false end
+            s.acc.Push(i)
+            s.at.Push(off)
+        else op == OP_ADDR and g.i_b[i] < 0 and g.i_res[i] >= 0:
+            dest := g.i_d[i] + off as i64
+            if dest < 0 or dest > s.size as i64 or not uh_collect(
+                g, g.i_res[i], dest as int, s, ix
+            ):
+                ret false
+            end
+        else op == OP_ICMP and (g.i_x[i] == CC_EQ or g.i_x[i] == CC_NE) and null_val(
+            g, g.i_a[i] == v ? g.i_b[i] : g.i_a[i]
+        ):
+            s.cmps.Push(i)
+        else op == OP_CALL and calls_free(g, i) and off == 0:
+            s.frees.Push(i)
+        else op == OP_CALL and uh_helper(g, i, v, off, s):
+            s.calls.Push(i)
+        else:
+            ret false
+        end
+    end
+    ret true
+end
+
+func uh_helper(g &: Ng, i: int, v: int, off: int, s &: Uh): bool:
+    cv := g.i_a[i]
+    if cv < 0 or g.v_kind[cv] != VK_GLB or g.v_i[cv] != 0 or (g.i_f[i] & IF_VARARG) != 0: ret false end
+    e := ic_lookup(g, g.v_def[cv])
+    if e < 0 or g.v_def[cv] == g.f_sym or g.ic.e_rec[e] or g.i_pcount[i] != g.ic.e_na[e] or late_fn(
+        g, g.v_def[cv]
+    ):
+        ret false
+    end
+    repeat g.i_pcount[i] in k:
+        p := g.i_ps[i] + 3 * k
+        if (g.pool[p + 1] & IF_BYVAL) != 0: ret false end
+        if g.pool[p] == v:
+            reach := g.ic.reach[g.ic.e_am0[e] + k]
+            if reach < 0 or off + reach > s.size: ret false end
+        end
+    end
+    ret true
+end
+
+func arg_reach(g &: Ng, av: int): int:
+    if av < 0 or g.v_ty[av] != T_PTR or not unheap_on(g): ret -1 end
+    mut vals := Vector {} as Vector<int>
+    mut offs := Vector {} as Vector<int>
+    defer vals.Free()
+    defer offs.Free()
+    vals.Push(av)
+    offs.Push(0)
+    mut reach := 0
+    mut q := 0
+    until q < vals.Len():
+        v := vals[q]
+        each b in g.b_rpo:
+            mut i := g.b_first[b]
+            until i >= 0:
+                if uses_val(g, i, v):
+                    op := g.i_op[i]
+                    plain := (g.i_f[i] & (IF_VOLATILE | IF_ATOMIC)) == 0
+                    mut t := -1
+                    if op == OP_LOAD and plain: t = g.i_ty[i] end
+                    if op == OP_STORE and plain and g.i_a[i] != v: t = g.v_ty[g.i_a[i]] end
+                    if t >= 0:
+                        end_at := offs[q] + tsize(g, t)
+                        if end_at > reach: reach = end_at end
+                    else op == OP_ADDR and g.i_b[i] < 0 and g.i_res[i] >= 0 and g.i_d[i] >= 0 and
+                        g.i_d[i] <= UH_MAX_SIZE and offs[q] <= UH_MAX_SIZE:
+                        vals.Push(g.i_res[i])
+                        offs.Push(offs[q] + g.i_d[i] as int)
+                    else:
+                        ret -1
+                    end
+                end
+                i = g.i_next[i]
+            end
+        end
+        q++
+    end
+    ret reach
+end
+
+func uh_split(g &: Ng, site: int, s &: Uh, memo &: HashMap<i64, int>):
+    entry_at := g.b_first[0]
+    repeat s.off.Len() in k:
+        na := ins_new(g, OP_ALLOCA, T_PTR)
+        g.i_x[na] = s.typ[k]
+        s.slot.Push(new_res(g, na))
+        ins_before(g, entry_at, na)
+        st := ins_new(g, OP_STORE, T_VOID)
+        g.i_a[st] = s.zeroed ? zero_of(g, s.typ[k]) : new_val(g, VK_UNDEF, s.typ[k], 0 as i64)
+        g.i_b[st] = s.slot[k]
+        g.i_x[st] = s.typ[k]
+        ins_before(g, site, st)
+    end
+    repeat s.acc.Len() in u:
+        i := s.acc[u]
+        if g.i_op[i] == OP_LOAD and not is_vec(g, g.i_ty[i]):
+            g.i_a[i] = uh_slot(g, s, s.at[u])
+        else g.i_op[i] == OP_LOAD:
+            lo := lg_ins(g, i, OP_LOAD, T_F64, uh_slot(g, s, s.at[u]), -1)
+            hi := lg_ins(g, i, OP_LOAD, T_F64, uh_slot(g, s, s.at[u] + 8), -1)
+            g.i_op[i] = OP_VPAIR
+            g.i_a[i] = lo
+            g.i_b[i] = hi
+            g.i_f[i] = 0
+        end
+    end
+    repeat s.acc.Len() in w:
+        i := s.acc[w]
+        if g.i_op[i] == OP_STORE and not is_vec(g, g.v_ty[g.i_a[i]]):
+            g.i_b[i] = uh_slot(g, s, s.at[w])
+        else g.i_op[i] == OP_STORE:
+            repeat 2 in lane:
+                sv := ins_new(g, OP_STORE, T_VOID)
+                g.i_a[sv] = lane_of(g, g.i_a[i], lane, memo)
+                g.i_b[sv] = uh_slot(g, s, s.at[w] + 8 * lane)
+                g.i_x[sv] = T_F64
+                ins_before(g, i, sv)
+            end
+            ins_unlink(g, i)
+        end
+    end
+    each c in s.cmps:
+        g.v_repl[g.i_res[c]] = const_int(g, T_I1, g.i_x[c] == CC_NE ? 1 as i64 : 0 as i64)
+        ins_unlink(g, c)
+    end
+    each f in s.frees:
+        ins_unlink(g, f)
+    end
+    ins_unlink(g, site)
+end
+
+func uh_sites(g &: Ng, sites &: Vector<int>):
+    mut s := Uh {}
+    each b in g.b_rpo:
+        mut i := g.b_first[b]
+        until i >= 0:
+            if uh_site(g, i, s): sites.Push(i) end
+            i = g.i_next[i]
+        end
+    end
+    uh_free(s)
+end
+
+func uh_after_free(g &: Ng, site: int, s &: Uh): bool:
+    mut seen := Vector {} as Vector<int>
+    mut succ := Vector {} as Vector<int>
+    defer seen.Free()
+    defer succ.Free()
+    each f in s.frees:
+        mut i := g.i_next[f]
+        until i >= 0:
+            if listed(s.frees, i) or listed(s.acc, i) or listed(s.calls, i): ret true end
+            i = g.i_next[i]
+        end
+        seen.Clear()
+        seen.Push(g.i_blk[f])
+        mut q := 0
+        until q < seen.Len():
+            blk_succs(g, seen[q], succ)
+            q++
+            each b in succ:
+                if b == g.i_blk[f] and b != g.i_blk[site]: ret true end
+                if b != g.i_blk[site] and not listed(seen, b):
+                    if uh_used_in(
+                        g, s.frees, b
+                    ) or uh_used_in(g, s.acc, b) or uh_used_in(g, s.calls, b):
+                        ret true
+                    end
+                    seen.Push(b)
+                end
+            end
+        end
+    end
+    ret false
+end
+
+func uh_used_in(g &: Ng, list: Vector<int>, b: int): bool:
+    each i in list:
+        if g.i_blk[i] == b: ret true end
+    end
+    ret false
+end
+
+func listed(xs: Vector<int>, x: int): bool:
+    each y in xs:
+        if y == x: ret true end
+    end
+    ret false
+end
+
+func index_free(ix &: UseIdx):
+    ix.uh.Free()
+    ix.ui.Free()
+    ix.un.Free()
+end
+
+func uh_inline(g &: Ng, sites: Vector<int>): bool:
+    mut loops := Vector {} as Vector<int>
+    mut ix := UseIdx {}
+    mut todo := Vector {} as Vector<int>
+    defer loops.Free()
+    defer index_free(ix)
+    defer todo.Free()
+    innermost_loops(g, loops)
+    use_index(g, ix)
+    mut grown := 0
+    each site in sites:
+        mut s := Uh {}
+        ok := loops[g.i_blk[site]] != 0 and uh_site(g, site, s) and uh_collect(
+            g, g.i_res[site], 0, s, ix
+        ) and s.calls.Len() > 0 and not uh_after_free(g, site, s)
+        mut cost := 0
+        if ok:
+            each c in s.calls:
+                if not listed(todo, c): cost += g.ic.e_cost[ic_lookup(g, g.v_def[g.i_a[c]])] end
+            end
+            if grown + cost <= UH_MAX_GROW:
+                grown += cost
+                each c2 in s.calls:
+                    if not listed(todo, c2): todo.Push(c2) end
+                end
+            end
+        end
+        uh_free(s)
+    end
+    repl_grow(g)
+    each c in todo:
+        repeat g.i_pcount[c] in k:
+            q := g.i_ps[c] + 3 * k
+            g.pool[q] = resolve(g, g.pool[q])
+        end
+        inline_call(g, c, ic_lookup(g, g.v_def[g.i_a[c]]))
+    end
+    if todo.Len() == 0: ret false end
+    g.ic.newc.Clear()
+    ensure_terms(g)
+    build_cfg(g)
+    remap_all(g)
+    simplify_phis(g)
+    opt_rounds(g)
+    ret true
+end
+
+func unheap(g &: Ng): bool:
+    if not unheap_on(g): ret false end
+    mut sites := Vector {} as Vector<int>
+    mut memo := HashMap {} as HashMap<i64, int>
+    defer sites.Free()
+    defer memo.Free()
+    uh_sites(g, sites)
+    if sites.Len() == 0: ret false end
+    inlined := uh_inline(g, sites)
+    if inlined:
+        sites.Clear()
+        uh_sites(g, sites)
+    end
+    mut changed := false
+    mut places := 0
+    repl_grow(g)
+    each site in sites:
+        mut ix := UseIdx {}
+        use_index(g, ix)
+        mut s := Uh {}
+        if uh_site(g, site, s) and uh_collect(
+            g, g.i_res[site], 0, s, ix
+        ) and s.calls.Len() == 0 and places + s.off.Len() <= UH_MAX_PLACES and
+            not uh_after_free(g, site, s):
+            places += s.off.Len()
+            uh_split(g, site, s, memo)
+            repl_grow(g)
+            remap_all(g)
+            changed = true
+        end
+        uh_free(s)
+        index_free(ix)
+    end
+    if changed:
+        dce(g)
+        mem2reg(g)
+        simplify_phis(g)
+    end
+    ret changed or inlined
+end
+
+func unentered_loops(g &: Ng): bool:
+    if not unheap_on(g): ret false end
+    build_dom(g)
+    mut l := Lp {}
+    repeat g.b_first.Len(): l.inl.Push(0) end
+    lp_find(g, l)
+    repl_grow(g)
+    mut changed := false
+    repeat l.head.Len() in k:
+        if unentered_one(g, l, l.head[k], k + 1): changed = true end
+    end
+    l.head.Free()
+    l.size.Free()
+    l.inl.Free()
+    l.wl.Free()
+    l.succ.Free()
+    if changed:
+        ensure_terms(g)
+        build_cfg(g)
+        remap_all(g)
+        simplify_phis(g)
+    end
+    ret changed
+end
+
+func unentered_one(g &: Ng, l &: Lp, h: int, mark: int): bool:
+    t := g.b_last[h]
+    if t < 0 or g.i_op[t] != OP_CBR: ret false end
+    c := g.i_prev[t]
+    if c < 0 or g.i_op[c] != OP_ICMP or g.i_res[c] != g.i_a[t]: ret false end
+    pv := g.i_prev[c]
+    if pv < 0 or g.i_op[pv] != OP_PHI: ret false end
+    _n := lp_body(g, l, h, mark)
+    pre := lp_outside_pred(g, l, h, mark)
+    if pre < 0: ret false end
+    a := entry_val(g, h, g.i_a[c], pre)
+    b := entry_val(g, h, g.i_b[c], pre)
+    if not is_cint(g, a) or not is_cint(g, b): ret false end
+    dest := eval_icmp(g, g.v_ty[a], g.i_x[c], g.v_i[a], g.v_i[b]) ? g.i_b[t] : g.i_c[t]
+    if l.inl[dest] == mark or (l.inl[g.i_b[t]] != mark and l.inl[g.i_c[t]] != mark): ret false end
+    mut i := g.b_first[h]
+    until i != c:
+        nx := g.i_next[i]
+        v := entry_val(g, h, g.i_res[i], pre)
+        g.v_repl[g.i_res[i]] = v
+        ins_unlink(g, i)
+        i = nx
+    end
+    g.i_op[t] = OP_BR
+    g.i_a[t] = -1
+    g.i_b[t] = dest
+    g.i_c[t] = -1
+    ret true
+end
+
+func entry_val(g &: Ng, h: int, v: int, pre: int): int:
+    if v < 0 or g.v_kind[v] != VK_INS: ret v end
+    d := g.v_def[v]
+    if g.i_op[d] != OP_PHI or g.i_blk[d] != h: ret v end
+    repeat g.i_pcount[d] in k:
+        if g.pool[g.i_ps[d] + 2 * k + 1] == pre: ret resolve(g, g.pool[g.i_ps[d] + 2 * k]) end
+    end
+    ret v
+end

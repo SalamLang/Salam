@@ -91995,7 +91995,7 @@ throw _conv_err(
 s, ErrorKind.Syntax, "'" + s.Substr(i, w) + "' is not a boolean", i, "conv.not_bool"
 ).OwnMessage()
 end
-func _parse_int(s: str, max_pos: i64, bits: str, quiet: bool): i64 throw:
+noinline func _parse_int(s: str, max_pos: i64, bits: str, quiet: bool): i64 throw:
 bp := _bp(s)
 n := s.Len()
 mut i := _lead(bp, n)
@@ -92045,6 +92045,45 @@ s, ErrorKind.Syntax, "no digits after '" + s.Substr(start, 1) + "'", i, "conv.no
 end
 if neg: ret v end
 ret -v
+end
+noinline func _parse_uint(s: str, quiet: bool): u64 throw:
+bp := _bp(s)
+n := s.Len()
+mut i := _lead(bp, n)
+e := _trail(bp, i, n)
+if i >= e:
+throw quiet ? _quiet_err() : _empty_err(s, i)
+end
+start := i
+if _ub(bp, i) == 43: i++ end
+mut v := 0 as u64
+mut any := false
+until i < e:
+c := _ub(bp, i)
+mut d := c - 48
+mut w := 1
+if c < 48 or c > 57:
+d = _native_digit(bp, i, n)
+w = 2
+end
+if d < 0:
+throw quiet ? _quiet_err() : _bad_char(s, bp, i, n)
+end
+if v > (1844674407370955161 as u64) or (v == (1844674407370955161 as u64) and d > 5):
+if quiet: throw _quiet_err() end
+throw _conv_err(
+s, ErrorKind.OutOfRange, "number does not fit in u64", start, "conv.overflow"
+)
+end
+v = v * (10 as u64) + (d as u64)
+any = true
+i += w
+end
+if not any:
+if quiet: throw _quiet_err() end
+throw _conv_err(s, ErrorKind.Syntax, "no digits after '+'", i, "conv.no_digits")
+end
+ret v
 end
 pure func _hex_digit(c: int): int:
 if c >= 48 and c <= 57: ret c - 48
@@ -92181,7 +92220,7 @@ end
 ret start
 end
 if not SALAM_KERNEL:
-func _parse_float(s: str, quiet: bool): f64 throw:
+noinline func _parse_float(s: str, quiet: bool): f64 throw:
 start := try _float_check(s, quiet)
 v := numfmt.ScanFloat(s)
 if start >= 0 and v != 0.0 and v / 2.0 == v:
@@ -92391,6 +92430,32 @@ end
 end
 try:
 ret _parse_int(s, 9223372036854775807 as i64, "64 bits", true)
+catch:
+ret fallback
+end
+end
+@en "ParseUint"
+@fa "تجزیه عدد بی علامت"
+pub func ParseUint(s: str): u64 throw:
+if not defined(SALAM_JS):
+mut exact := 0 as u64
+if numfmt.ScanUintExact(s, exact):
+ret exact
+end
+end
+ret try _parse_uint(s, false)
+end
+@en "ParseUintOr"
+@fa "تجزیه عدد بی علامت با پیش فرض"
+pub func ParseUintOr(s: str, fallback: u64): u64:
+if not defined(SALAM_JS):
+mut exact := 0 as u64
+if numfmt.ScanUintExact(s, exact):
+ret exact
+end
+end
+try:
+ret _parse_uint(s, true)
 catch:
 ret fallback
 end
@@ -94116,13 +94181,28 @@ if sign == 45:
 if n > (max as u64) + (1 as u64):
 ret false
 end
-v = -(n as i64)
+v = ((0 as u64) - n) as i64
 ret true
 end
 if n > max as u64:
 ret false
 end
 v = n as i64
+ret true
+end
+@en "ScanUintExact"
+@fa "خواندن عدد بی علامت دقیق"
+pub func ScanUintExact(s: str, v &: u64): bool:
+if (s as void*) as u64 == (0 as u64):
+ret false
+end
+from := _bp(s)[0] as int == 43 ? 1 as u64 : 0 as u64
+mut used := 0 as u64
+n := _scan_digits((((_bp(s) as u64) + from) as void*) as i8*, used)
+if used == (0 as u64):
+ret false
+end
+v = n
 ret true
 end
 @en "ScanFloatExact"
@@ -94523,10 +94603,10 @@ end
 inline pure func _byte_of(x: u64, n: u64): u64:
 ret (x >> (n * (8 as u64))) & (255 as u64)
 end
-inline pure func _digits_in(x: u64): u64:
-marks := ((x + (0x7676767676767676 as u64)) | x) & ((ONES8 as u64) << (7 as u64))
-ret _low_bytes(marks)
+inline pure func _other_marks(x: u64): u64:
+ret ((x + (0x7676767676767676 as u64)) | x) & ((ONES8 as u64) << (7 as u64))
 end
+inline pure func _digits_in(x: u64): u64: ret _low_bytes(_other_marks(x)) end
 inline pure func _join8(digits: u64): u64:
 pairs := (digits * (10 as u64)) + (digits >> (8 as u64))
 low := (pairs & (0xFF000000FF as u64)) * (0xF424000000064 as u64)
@@ -94536,37 +94616,31 @@ end
 inline pure func _join_first(x: u64, n: u64): u64:
 ret _join8((x << ((56 as u64) - (n * (8 as u64)))) << (8 as u64))
 end
+inline pure func _fits64(head: u64, last: u64, digits: u64): bool:
+if digits != (20 as u64): ret digits < (20 as u64) end
+ret head < (1844674407370955 as u64) or (head == (1844674407370955 as u64) and last <= (1615 as u64))
+end
 func _scan_digits(sp: i8*, used &: u64): u64:
 p := sp as u64
 used = 0 as u64
 mut k := 0 as u64
 mut acc := 0 as u64
-until k < (16 as u64):
-if not _in_page(p + k):
-ret 0
-end
+until k <= (16 as u64) and _in_page(p + k):
 x := _get8(p + k)
-n := _digits_in(x)
-if n < (8 as u64):
-if _byte_of(x, n) != (48 as u64):
+others := _other_marks(x)
+if others != (0 as u64):
+n := _low_bytes(others)
+last := _join_first(x, n)
+if _byte_of(x, n) != (48 as u64) or not _fits64(acc, last, k + n):
 ret 0
 end
 used = k + n
-ret (acc * TENS[n as int]) + _join_first(x, n)
+ret (acc * TENS[n as int]) + last
 end
 acc = (acc * (100000000 as u64)) + _join8(x)
 k += 8 as u64
 end
-mut d := _get_digit(p + k)
-until d < (10 as u32) and k < (18 as u64):
-acc = (acc * (10 as u64)) + (d as u64)
-k++
-d = _get_digit(p + k)
-end
-if sp[k] as int == 0:
-used = k
-end
-ret acc
+ret 0
 end
 func _scan_plain(sp: i8*, v &: f64): bool:
 neg := sp[0] as int == 45
@@ -94655,7 +94729,7 @@ func _scan_digits(sp: i8*, used &: u64): u64:
 mut k := 0 as u64
 mut acc := 0 as u64
 mut d := ((sp[k] as u8) as u32) - (48 as u32)
-until d < (10 as u32) and k < (18 as u64):
+until d < (10 as u32) and k < (19 as u64):
 acc = (acc * (10 as u64)) + (d as u64)
 k++
 d = ((sp[k] as u8) as u32) - (48 as u32)
@@ -94711,44 +94785,55 @@ end
 inline pure func _spill(w: u64, sign: u64): u64:
 ret (w >> (1 as u64)) >> ((63 as u64) - sign)
 end
-func _write_mag(x: u64, neg: bool, at: u64): int:
+inline pure func _bcd4(v: u64): u64:
+q := (v * (5243 as u64)) >> (19 as u64)
+y := (v << (16 as u64)) - (q * (6553599 as u64))
+t := ((y * (103 as u64)) >> (10 as u64)) & (0xF000F as u64)
+ret (y << (8 as u64)) - (t * (2559 as u64))
+end
+func _write_digits(x: u64, at: u64): int:
 q := x / (100000000 as u64)
 tail := _bcd8((x - (q * (100000000 as u64))) as u32)
-sign := neg ? 8 as u64 : 0 as u64
-dash := neg ? 45 as u64 : 0 as u64
-mut n := 8 as u64
-mut w0 := 0 as u64
-mut w1 := 0 as u64
-mut w2 := 0 as u64
-if q == (0 as u64):
-skip := _low_bytes(tail | ((1 as u64) << (56 as u64))) * (8 as u64)
-n -= skip >> (3 as u64)
-w0 = (tail | (ZEROS8 as u64)) >> skip
-else q < (100000000 as u64):
-h := _bcd8(q as u32)
 z := tail | (ZEROS8 as u64)
-skip := _low_bytes(h | ((1 as u64) << (56 as u64))) * (8 as u64)
-w0 = ((h | (ZEROS8 as u64)) >> skip) | ((z << ((56 as u64) - skip)) << (8 as u64))
-w1 = z >> skip
-n = (16 as u64) - (skip >> (3 as u64))
-else:
+if q >= (100000000 as u64):
 top := q / (100000000 as u64)
 mid := _bcd8((q - (top * (100000000 as u64))) as u32) | (ZEROS8 as u64)
-h := _bcd8(top as u32)
-z := tail | (ZEROS8 as u64)
-skip := _low_bytes(h | ((1 as u64) << (56 as u64))) * (8 as u64)
+h := _bcd4(top)
+zeros := _low_bytes(h)
+skip := (zeros * (8 as u64)) + (32 as u64)
 room := (64 as u64) - skip
-w0 = ((h | (ZEROS8 as u64)) >> skip) | (mid << room)
-w1 = (mid >> skip) | (z << room)
-w2 = z >> skip
-n = (24 as u64) - (skip >> (3 as u64))
+_put8(at, (((h << (32 as u64)) | (ZEROS8 as u64)) >> skip) | (mid << room))
+_put8(at + (8 as u64), (mid >> skip) | (z << room))
+_put8(at + (16 as u64), z >> skip)
+ret ((20 as u64) - zeros) as int
 end
-_put8(at, (w0 << sign) | dash)
-_put8(at + (8 as u64), (w1 << sign) | _spill(w0, sign))
+if q == (0 as u64):
+zeros := _low_bytes(tail | ((1 as u64) << (56 as u64)))
+_put8(at, z >> (zeros * (8 as u64)))
+_put8(at + (8 as u64), 0 as u64)
+ret ((8 as u64) - zeros) as int
+end
+h := _bcd8(q as u32)
+zeros := _low_bytes(h | ((1 as u64) << (56 as u64)))
+skip := zeros * (8 as u64)
+w := (z << ((56 as u64) - skip)) << (8 as u64)
+_put8(at, ((h | (ZEROS8 as u64)) >> skip) | w)
+_put8(at + (8 as u64), z >> skip)
 if x >= (SHORT_MAX as u64):
-_put8(at + (16 as u64), (w2 << sign) | _spill(w1, sign))
+_put8(at + (16 as u64), 0 as u64)
 end
-ret (n + (sign >> (3 as u64))) as int
+ret ((16 as u64) - zeros) as int
+end
+func _write_mag(x: u64, neg: bool, at: u64): int:
+n := _write_digits(x, at)
+if not neg: ret n end
+p := (at as void*) as u64*
+w0 := p[0]
+w1 := p[1]
+if x >= (SHORT_MAX as u64): p[2] = (p[2] << (8 as u64)) | (w1 >> (56 as u64)) end
+p[1] = (w1 << (8 as u64)) | (w0 >> (56 as u64))
+p[0] = (w0 << (8 as u64)) | (45 as u64)
+ret n + 1
 end
 func _format_mag(x: u64, neg: bool): str:
 buf := mem.MustAllocate(x >= (SHORT_MAX as u64) ? 24 as u64 : 16 as u64) as str
@@ -393507,7 +393592,7 @@ function numfmt__fast_parse(sp, used, out) { let i = 0; let c = numfmt__byte(sp,
 any = true; let v = __sal_o32(c - 48, 1); if (node < 19) { if (node > 0 || v !== 0) { man = BigInt.asUintN(64, BigInt.asUintN(64, man * 10n) + BigInt.asUintN(64, BigInt(v))); node = __sal_o32(node + 1); } if (point) { dexp = __sal_o32(dexp - 1, 1); } } else { if (v !== 0) { trunc_ = true; } if (!point) { dexp = __sal_o32(dexp + 1); } } } i = __sal_o32(i + 1); c = numfmt__byte(sp, i); } if (!any) { return false; } if (c === 101 || c === 69) { let j = __sal_o32(i + 1); let esign = 1; let ec = numfmt__byte(sp, j); if (ec === 43 || ec === 45) { if (ec === 45) { esign = (-1); } j = __sal_o32(j + 1); } if (numfmt__is_digit(numfmt__byte(sp, j))) { let ev = 0; while (numfmt__is_digit(numfmt__byte(sp, j)) || numfmt__byte(sp, j) === 95 && numfmt__is_digit(numfmt__byte(sp, __sal_o32(j + 1)))) { if (numfmt__byte(sp, j) !== 95 && ev < 100000) { ev = __sal_o32(__sal_o32(ev * 10, 2) + __sal_o32(numfmt__byte(sp, j) - 48, 1)); } j = __sal_o32(j + 1); } dexp = __sal_o32(dexp + __sal_o32(esign * ev, 2)); i = j; } } let bits = 0n; if (8 === 8 && !trunc_ && (man <= 9007199254740992n) && dexp >= (-22) && dexp <= 22) { let exact = Number(man); bits = numfmt__f64_bits(dexp < 0 ? exact / numfmt__F10[__sal_o32(-dexp, 3)] : exact * numfmt__F10[dexp]); } else if ((man !== 0n)) {
 if (!(() => { const __ref = [bits]; const __r = numfmt__eisel_lemire(man, dexp, __ref); bits = __ref[0]; return __r; })()) { return false; } if (trunc_) { let above = 0n; if (!(() => { const __a = BigInt.asUintN(64, man + 1n); const __ref2 = [above]; const __r2 = numfmt__eisel_lemire(__a, dexp, __ref2); above = __ref2[0]; return __r2; })() || (__sal_av(above) !== __sal_av(bits))) { return false; } } } if (neg) { bits = (bits | 9223372036854775808n); } used[0] = i; out[0] = bits; return true; } 19
 numfmt__scan_digits374
-function numfmt__scan_digits(sp, used) { let k = 0n; let acc = 0n; let d = ((((((sp[Number(k)]) & 255)) >>> 0) - 48) >>> 0); while (d < 10 && (k < 18n)) { acc = BigInt.asUintN(64, BigInt.asUintN(64, acc * 10n) + BigInt(d)); k = BigInt.asUintN(64, k + 1n); d = ((((((sp[Number(k)]) & 255)) >>> 0) - 48) >>> 0); } used[0] = ((sp[Number(k)]) | 0) === 0 ? k : 0n; return acc; } 18
+function numfmt__scan_digits(sp, used) { let k = 0n; let acc = 0n; let d = ((((((sp[Number(k)]) & 255)) >>> 0) - 48) >>> 0); while (d < 10 && (k < 19n)) { acc = BigInt.asUintN(64, BigInt.asUintN(64, acc * 10n) + BigInt(d)); k = BigInt.asUintN(64, k + 1n); d = ((((((sp[Number(k)]) & 255)) >>> 0) - 48) >>> 0); } used[0] = ((sp[Number(k)]) | 0) === 0 ? k : 0n; return acc; } 18
 numfmt__scan_plain55
 function numfmt__scan_plain(_sp, _v) { return false; } 13
 numfmt__mulhi471
@@ -393533,7 +393618,7 @@ std/core/core.salam1
 std/conv/numfmt/numfmt.salam17
 std/mem/mem.salam1
 02
-6114
+6814
 conv__fill_hex335
 function conv__fill_hex(p, x, ndigits) { p[ndigits] = 0; let v = x; let i = __sal_o32(ndigits - 1, 1); while (i >= 0) { let d = Number(BigInt.asIntN(32, v % 16n)); if (d < 10) { p[i] = ((__sal_o32(d + 48)) << 24 >> 24); } else { p[i] = ((__sal_o32(d + 87)) << 24 >> 24); } v = BigInt.asUintN(64, v / 16n); i = __sal_o32(i - 1, 1); } } 8
 conv__bp48
@@ -393569,7 +393654,9 @@ function conv__quiet_err() { return core___Error__New(1, ""); } 16
 conv__parse_bool1093
 function conv__parse_bool(s, quiet) { let n = __sal_len(s); let bp = conv__bp(s); let i = conv__lead(bp, n); let e = conv__trail(bp, i, n); let w = __sal_o32(e - i, 1); if (w === 0) { let u = __salc_core_2eError_2133232742(quiet ? conv__quiet_err() : conv__empty_err(s, i)); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(u) } }); } if (conv__kw(bp, i, w, "true") || conv__kw(bp, i, w, "1") || conv__kw(bp, i, w, "yes") || conv__kw(bp, i, w, "on")) { return ({ tag: 0, value: { value: true } }); } if (conv__kw(bp, i, w, "false") || conv__kw(bp, i, w, "0") || conv__kw(bp, i, w, "no") || conv__kw(bp, i, w, "off")) { return ({ tag: 0, value: { value: false } }); } if (quiet) { let i2 = __salc_core_2eError_2133232742(conv__quiet_err()); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i2) } }); } let i3 = __salc_core_2eError_2133232742(core_Error_OwnMessage(__salc_core_2eError_2133232742(conv__conv_err(s, 1, `'${__sal_bsub(s, i, w)}' is not a boolean`, i, "conv.not_bool")))); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i3) } }); } 15
 conv__parse_int2086
-function conv__parse_int(s, max_pos, bits, quiet) { let bp = conv__bp(s); let n = __sal_len(s); let i = conv__lead(bp, n); let e = conv__trail(bp, i, n); if (i >= e) { let u = __salc_core_2eError_2133232742(quiet ? conv__quiet_err() : conv__empty_err(s, i)); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(u) } }); } let start = i; let c0 = conv__ub(bp, i); let neg = false; if (c0 === 45 || c0 === 43) { neg = c0 === 45; i = __sal_o32(i + 1); } let lim = neg ? __sal_o64(__sal_o64(-max_pos, 3) - 1n, 1) : __sal_o64(-max_pos, 3); let cut = BigInt.asIntN(64, lim / 10n); let v = 0n; let any = false; while (i < e) { let c = conv__ub(bp, i); let d = (-1); let w = 1; if (c >= 48 && c <= 57) { d = __sal_o32(c - 48, 1); } else { d = conv__native_digit(bp, i, n); w = 2; } if (d < 0) { let i2 = __salc_core_2eError_2133232742(quiet ? conv__quiet_err() : conv__bad_char(s, bp, i, n)); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i2) } }); } if ((v <= cut) && (v < BigInt.asIntN(64, __sal_o64(lim + BigInt(d)) / 10n))) { if (quiet) { let i3 = __salc_core_2eError_2133232742(conv__quiet_err()); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i3) } }); } let i4 = __salc_core_2eError_2133232742(core_Error_OwnMessage(__salc_core_2eError_2133232742(conv__conv_err(s, 5, `number does not fit in ${bits}`, start, "conv.overflow")))); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i4) } }); } v = __sal_o64(__sal_o64(v * 10n, 2) - BigInt(d), 1); any = true; i = __sal_o32(i + w); } if (!any) { if (quiet) { let i5 = __salc_core_2eError_2133232742(conv__quiet_err()); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i5) } }); } let i6 = __salc_core_2eError_2133232742(core_Error_OwnMessage(__salc_core_2eError_2133232742(conv__conv_err(s, 1, `no digits after '${__sal_bsub(s, start, 1)}'`, i, "conv.no_digits")))); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i6) } }); } if (neg) { return ({ tag: 0, value: { value: v } }); } return ({ tag: 0, value: { value: __sal_o64(-v, 3) } }); } 15
+function conv__parse_int(s, max_pos, bits, quiet) { let bp = conv__bp(s); let n = __sal_len(s); let i = conv__lead(bp, n); let e = conv__trail(bp, i, n); if (i >= e) { let u = __salc_core_2eError_2133232742(quiet ? conv__quiet_err() : conv__empty_err(s, i)); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(u) } }); } let start = i; let c0 = conv__ub(bp, i); let neg = false; if (c0 === 45 || c0 === 43) { neg = c0 === 45; i = __sal_o32(i + 1); } let lim = neg ? __sal_o64(__sal_o64(-max_pos, 3) - 1n, 1) : __sal_o64(-max_pos, 3); let cut = BigInt.asIntN(64, lim / 10n); let v = 0n; let any = false; while (i < e) { let c = conv__ub(bp, i); let d = (-1); let w = 1; if (c >= 48 && c <= 57) { d = __sal_o32(c - 48, 1); } else { d = conv__native_digit(bp, i, n); w = 2; } if (d < 0) { let i2 = __salc_core_2eError_2133232742(quiet ? conv__quiet_err() : conv__bad_char(s, bp, i, n)); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i2) } }); } if ((v <= cut) && (v < BigInt.asIntN(64, __sal_o64(lim + BigInt(d)) / 10n))) { if (quiet) { let i3 = __salc_core_2eError_2133232742(conv__quiet_err()); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i3) } }); } let i4 = __salc_core_2eError_2133232742(core_Error_OwnMessage(__salc_core_2eError_2133232742(conv__conv_err(s, 5, `number does not fit in ${bits}`, start, "conv.overflow")))); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i4) } }); } v = __sal_o64(__sal_o64(v * 10n, 2) - BigInt(d), 1); any = true; i = __sal_o32(i + w); } if (!any) { if (quiet) { let i5 = __salc_core_2eError_2133232742(conv__quiet_err()); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i5) } }); } let i6 = __salc_core_2eError_2133232742(core_Error_OwnMessage(__salc_core_2eError_2133232742(conv__conv_err(s, 1, `no digits after '${__sal_bsub(s, start, 1)}'`, i, "conv.no_digits")))); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i6) } }); } if (neg) { return ({ tag: 0, value: { value: v } }); } return ({ tag: 0, value: { value: __sal_o64(-v, 3) } }); } 16
+conv__parse_uint1686
+function conv__parse_uint(s, quiet) { let bp = conv__bp(s); let n = __sal_len(s); let i = conv__lead(bp, n); let e = conv__trail(bp, i, n); if (i >= e) { let u = __salc_core_2eError_2133232742(quiet ? conv__quiet_err() : conv__empty_err(s, i)); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(u) } }); } let start = i; if (conv__ub(bp, i) === 43) { i = __sal_o32(i + 1); } let v = 0n; let any = false; while (i < e) { let c = conv__ub(bp, i); let d = __sal_o32(c - 48, 1); let w = 1; if (c < 48 || c > 57) { d = conv__native_digit(bp, i, n); w = 2; } if (d < 0) { let i2 = __salc_core_2eError_2133232742(quiet ? conv__quiet_err() : conv__bad_char(s, bp, i, n)); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i2) } }); } if ((v > 1844674407370955161n) || (v === 1844674407370955161n) && d > 5) { if (quiet) { let i3 = __salc_core_2eError_2133232742(conv__quiet_err()); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i3) } }); } let i4 = __salc_core_2eError_2133232742(conv__conv_err(s, 5, "number does not fit in u64", start, "conv.overflow")); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i4) } }); } v = BigInt.asUintN(64, BigInt.asUintN(64, v * 10n) + BigInt.asUintN(64, BigInt(d))); any = true; i = __sal_o32(i + w); } if (!any) { if (quiet) { let i5 = __salc_core_2eError_2133232742(conv__quiet_err()); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i5) } }); } let i6 = __salc_core_2eError_2133232742(conv__conv_err(s, 1, "no digits after '+'", i, "conv.no_digits")); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i6) } }); } return ({ tag: 0, value: { value: v } }); } 15
 conv__hex_digit240
 function conv__hex_digit(c) { if (c >= 48 && c <= 57) { return __sal_o32(c - 48, 1); } else if (c >= 97 && c <= 102) {
 return __sal_o32(c - 87, 1); } else { if (c >= 65 && c <= 70) { return __sal_o32(c - 55, 1); } else { return (-1); } } } 15
@@ -393607,15 +393694,19 @@ function conv_ParseBoolOr(s, fallback) { let u = false; for (let i = 0; i < 1; i
 conv_ParseInt570
 function conv_ParseInt(s) { let u = conv__parse_int(s, 9223372036854775807n, "64 bits", false); { const __msubj7 = u; if ((__msubj7.tag === 1)) { let i = __salc_____Throws____Err__i64_1872054778(__msubj7.value); let i2 = __salc_core_2eError_2133232742(i.error); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i2) } }); } else if (true) { void (0); } } return ({ tag: 0, value: { value: (() => {const __msubj8 = u; if ((__msubj8.tag === 0)) { let i3 = __salc_____Throws____Ok__i64_934715728(__msubj8.value); let i4 = i3.value; return i4; } })() } }); } 15
 conv_ParseIntOr612
-function conv_ParseIntOr(s, fallback) { let u = false; for (let i = 0; i < 1; i++) { let i2 = conv__parse_int(s, 9223372036854775807n, "64 bits", true); { const __msubj9 = i2; if ((__msubj9.tag === 1)) { let i3 = __salc_____Throws____Err__i64_1872054778(__msubj9.value); let i4 = __salc_core_2eError_2133232742(i3.error); if (true) { core_Error_Release(i4); } u = true; } else if (true) { void (0); } } if (u) { break; } return (() => {const __msubj10 = i2; if ((__msubj10.tag === 0)) { let i5 = __salc_____Throws____Ok__i64_934715728(__msubj10.value); let i6 = i5.value; return i6; } })(); } return fallback; } 9
+function conv_ParseIntOr(s, fallback) { let u = false; for (let i = 0; i < 1; i++) { let i2 = conv__parse_int(s, 9223372036854775807n, "64 bits", true); { const __msubj9 = i2; if ((__msubj9.tag === 1)) { let i3 = __salc_____Throws____Err__i64_1872054778(__msubj9.value); let i4 = __salc_core_2eError_2133232742(i3.error); if (true) { core_Error_Release(i4); } u = true; } else if (true) { void (0); } } if (u) { break; } return (() => {const __msubj10 = i2; if ((__msubj10.tag === 0)) { let i5 = __salc_____Throws____Ok__i64_934715728(__msubj10.value); let i6 = i5.value; return i6; } })(); } return fallback; } 14
+conv_ParseUint545
+function conv_ParseUint(s) { let u = conv__parse_uint(s, false); { const __msubj11 = u; if ((__msubj11.tag === 1)) { let i = __salc_____Throws____Err__u64_1872054778(__msubj11.value); let i2 = __salc_core_2eError_2133232742(i.error); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i2) } }); } else if (true) { void (0); } } return ({ tag: 0, value: { value: (() => {const __msubj12 = u; if ((__msubj12.tag === 0)) { let i3 = __salc_____Throws____Ok__u64_934715728(__msubj12.value); let i4 = i3.value; return i4; } })() } }); } 16
+conv_ParseUintOr584
+function conv_ParseUintOr(s, fallback) { let u = false; for (let i = 0; i < 1; i++) { let i2 = conv__parse_uint(s, true); { const __msubj13 = i2; if ((__msubj13.tag === 1)) { let i3 = __salc_____Throws____Err__u64_1872054778(__msubj13.value); let i4 = __salc_core_2eError_2133232742(i3.error); if (true) { core_Error_Release(i4); } u = true; } else if (true) { void (0); } } if (u) { break; } return (() => {const __msubj14 = i2; if ((__msubj14.tag === 0)) { let i5 = __salc_____Throws____Ok__u64_934715728(__msubj14.value); let i6 = i5.value; return i6; } })(); } return fallback; } 9
 conv_Atoi590
-function conv_Atoi(s) { let u = conv__parse_int(s, 2147483647n, "32 bits", false); { const __msubj11 = u; if ((__msubj11.tag === 1)) { let i = __salc_____Throws____Err__i64_1872054778(__msubj11.value); let i2 = __salc_core_2eError_2133232742(i.error); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i2) } }); } else if (true) { void (0); } } return ({ tag: 0, value: { value: Number(BigInt.asIntN(32, (() => {const __msubj12 = u; if ((__msubj12.tag === 0)) { let i3 = __salc_____Throws____Ok__i64_934715728(__msubj12.value); let i4 = i3.value; return i4; } })())) } }); } 11
+function conv_Atoi(s) { let u = conv__parse_int(s, 2147483647n, "32 bits", false); { const __msubj15 = u; if ((__msubj15.tag === 1)) { let i = __salc_____Throws____Err__i64_1872054778(__msubj15.value); let i2 = __salc_core_2eError_2133232742(i.error); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i2) } }); } else if (true) { void (0); } } return ({ tag: 0, value: { value: Number(BigInt.asIntN(32, (() => {const __msubj16 = u; if ((__msubj16.tag === 0)) { let i3 = __salc_____Throws____Ok__i64_934715728(__msubj16.value); let i4 = i3.value; return i4; } })())) } }); } 11
 conv_AtoiOr629
-function conv_AtoiOr(s, fallback) { let u = false; for (let i = 0; i < 1; i++) { let i2 = conv__parse_int(s, 2147483647n, "32 bits", true); { const __msubj13 = i2; if ((__msubj13.tag === 1)) { let i3 = __salc_____Throws____Err__i64_1872054778(__msubj13.value); let i4 = __salc_core_2eError_2133232742(i3.error); if (true) { core_Error_Release(i4); } u = true; } else if (true) { void (0); } } if (u) { break; } return Number(BigInt.asIntN(32, (() => {const __msubj14 = i2; if ((__msubj14.tag === 0)) { let i5 = __salc_____Throws____Ok__i64_934715728(__msubj14.value); let i6 = i5.value; return i6; } })())); } return fallback; } 15
+function conv_AtoiOr(s, fallback) { let u = false; for (let i = 0; i < 1; i++) { let i2 = conv__parse_int(s, 2147483647n, "32 bits", true); { const __msubj17 = i2; if ((__msubj17.tag === 1)) { let i3 = __salc_____Throws____Err__i64_1872054778(__msubj17.value); let i4 = __salc_core_2eError_2133232742(i3.error); if (true) { core_Error_Release(i4); } u = true; } else if (true) { void (0); } } if (u) { break; } return Number(BigInt.asIntN(32, (() => {const __msubj18 = i2; if ((__msubj18.tag === 0)) { let i5 = __salc_____Throws____Ok__i64_934715728(__msubj18.value); let i6 = i5.value; return i6; } })())); } return fallback; } 15
 conv_ParseFloat547
-function conv_ParseFloat(s) { let u = conv__parse_float(s, false); { const __msubj15 = u; if ((__msubj15.tag === 1)) { let i = __salc_____Throws____Err__f64_1872054778(__msubj15.value); let i2 = __salc_core_2eError_2133232742(i.error); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i2) } }); } else if (true) { void (0); } } return ({ tag: 0, value: { value: (() => {const __msubj16 = u; if ((__msubj16.tag === 0)) { let i3 = __salc_____Throws____Ok__f64_934715728(__msubj16.value); let i4 = i3.value; return i4; } })() } }); } 17
+function conv_ParseFloat(s) { let u = conv__parse_float(s, false); { const __msubj19 = u; if ((__msubj19.tag === 1)) { let i = __salc_____Throws____Err__f64_1872054778(__msubj19.value); let i2 = __salc_core_2eError_2133232742(i.error); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i2) } }); } else if (true) { void (0); } } return ({ tag: 0, value: { value: (() => {const __msubj20 = u; if ((__msubj20.tag === 0)) { let i3 = __salc_____Throws____Ok__f64_934715728(__msubj20.value); let i4 = i3.value; return i4; } })() } }); } 17
 conv_ParseFloatOr586
-function conv_ParseFloatOr(s, fallback) { let u = false; for (let i = 0; i < 1; i++) { let i2 = conv__parse_float(s, true); { const __msubj17 = i2; if ((__msubj17.tag === 1)) { let i3 = __salc_____Throws____Err__f64_1872054778(__msubj17.value); let i4 = __salc_core_2eError_2133232742(i3.error); if (true) { core_Error_Release(i4); } u = true; } else if (true) { void (0); } } if (u) { break; } return (() => {const __msubj18 = i2; if ((__msubj18.tag === 0)) { let i5 = __salc_____Throws____Ok__f64_934715728(__msubj18.value); let i6 = i5.value; return i6; } })(); } return fallback; } 11
+function conv_ParseFloatOr(s, fallback) { let u = false; for (let i = 0; i < 1; i++) { let i2 = conv__parse_float(s, true); { const __msubj21 = i2; if ((__msubj21.tag === 1)) { let i3 = __salc_____Throws____Err__f64_1872054778(__msubj21.value); let i4 = __salc_core_2eError_2133232742(i3.error); if (true) { core_Error_Release(i4); } u = true; } else if (true) { void (0); } } if (u) { break; } return (() => {const __msubj22 = i2; if ((__msubj22.tag === 0)) { let i5 = __salc_____Throws____Ok__f64_934715728(__msubj22.value); let i6 = i5.value; return i6; } })(); } return fallback; } 11
 conv_IsNaNF44
 function conv_IsNaNF(x) { return x !== x; } 21
 conv_FormatFloatShort713
@@ -393625,9 +393716,9 @@ function conv_FormatFloatPrec(x, prec) { if (x !== x) { return conv__signed(fals
 conv_FormatHex298
 function conv_FormatHex(x) { let ndigits = 1; let t = x; while ((t >= 16n)) { t = BigInt.asUintN(64, t / 16n); ndigits = __sal_o32(ndigits + 1); } let buf = __sal_str(mem_MustAllocate(BigInt.asUintN(64, BigInt(__sal_o32(ndigits + 1))))); conv__fill_hex(__sal_bytes(buf), x, ndigits); return buf; } 13
 conv_ParseHex543
-function conv_ParseHex(s) { let u = conv__parse_hex(s, false); { const __msubj19 = u; if ((__msubj19.tag === 1)) { let i = __salc_____Throws____Err__i64_1872054778(__msubj19.value); let i2 = __salc_core_2eError_2133232742(i.error); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i2) } }); } else if (true) { void (0); } } return ({ tag: 0, value: { value: (() => {const __msubj20 = u; if ((__msubj20.tag === 0)) { let i3 = __salc_____Throws____Ok__i64_934715728(__msubj20.value); let i4 = i3.value; return i4; } })() } }); } 15
+function conv_ParseHex(s) { let u = conv__parse_hex(s, false); { const __msubj23 = u; if ((__msubj23.tag === 1)) { let i = __salc_____Throws____Err__i64_1872054778(__msubj23.value); let i2 = __salc_core_2eError_2133232742(i.error); return ({ tag: 1, value: { error: __salc_core_2eError_2133232742(i2) } }); } else if (true) { void (0); } } return ({ tag: 0, value: { value: (() => {const __msubj24 = u; if ((__msubj24.tag === 0)) { let i3 = __salc_____Throws____Ok__i64_934715728(__msubj24.value); let i4 = i3.value; return i4; } })() } }); } 15
 conv_ParseHexOr582
-function conv_ParseHexOr(s, fallback) { let u = false; for (let i = 0; i < 1; i++) { let i2 = conv__parse_hex(s, true); { const __msubj21 = i2; if ((__msubj21.tag === 1)) { let i3 = __salc_____Throws____Err__i64_1872054778(__msubj21.value); let i4 = __salc_core_2eError_2133232742(i3.error); if (true) { core_Error_Release(i4); } u = true; } else if (true) { void (0); } } if (u) { break; } return (() => {const __msubj22 = i2; if ((__msubj22.tag === 0)) { let i5 = __salc_____Throws____Ok__i64_934715728(__msubj22.value); let i6 = i5.value; return i6; } })(); } return fallback; } 29
+function conv_ParseHexOr(s, fallback) { let u = false; for (let i = 0; i < 1; i++) { let i2 = conv__parse_hex(s, true); { const __msubj25 = i2; if ((__msubj25.tag === 1)) { let i3 = __salc_____Throws____Err__i64_1872054778(__msubj25.value); let i4 = __salc_core_2eError_2133232742(i3.error); if (true) { core_Error_Release(i4); } u = true; } else if (true) { void (0); } } if (u) { break; } return (() => {const __msubj26 = i2; if ((__msubj26.tag === 0)) { let i5 = __salc_____Throws____Ok__i64_934715728(__msubj26.value); let i6 = i5.value; return i6; } })(); } return fallback; } 29
 __salz_____Throws____Ok__bool74
 function __salz_____Throws____Ok__bool() {
     return { value: false };
@@ -393645,6 +393736,16 @@ function __salz_____Throws____Ok__i64() {
 29
 __salz_____Throws____Err__i6483
 function __salz_____Throws____Err__i64() {
+    return { error: __salz_Error() };
+}
+28
+__salz_____Throws____Ok__u6470
+function __salz_____Throws____Ok__u64() {
+    return { value: 0n };
+}
+29
+__salz_____Throws____Err__u6483
+function __salz_____Throws____Err__u64() {
     return { error: __salz_Error() };
 }
 28
@@ -393682,6 +393783,10 @@ __salc_____Throws____Err__i64_1872054778108
 function __salc_____Throws____Err__i64_1872054778(o){return{error:__salc_core_2eError_2133232742(o.error)};}38
 __salc_____Throws____Ok__i64_93471572874
 function __salc_____Throws____Ok__i64_934715728(o){return{value:o.value};}40
+__salc_____Throws____Err__u64_1872054778108
+function __salc_____Throws____Err__u64_1872054778(o){return{error:__salc_core_2eError_2133232742(o.error)};}38
+__salc_____Throws____Ok__u64_93471572874
+function __salc_____Throws____Ok__u64_934715728(o){return{value:o.value};}40
 __salc_____Throws____Err__f64_1872054778108
 function __salc_____Throws____Err__f64_1872054778(o){return{error:__salc_core_2eError_2133232742(o.error)};}38
 __salc_____Throws____Ok__f64_93471572874
